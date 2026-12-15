@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Secrets & environment
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
+
+# STRICT NO-DATA POLICY: never commit datasets, ledgers, papers, or outputs
+data/
+inputs/
+outputs/
+ledger/
+projects/
+derived/
+releases/
+papers/
+new_papers/
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.parquet
+*.feather
+*.sqlite
+*.sqlite3
+*.db
+*.npy
+*.npz
+*.pkl
+*.pickle
+*.pdf
+*.docx
+*.pptx
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+
+# OS & editor
+.DS_Store
+~$*
+.vscode/
+.idea/
