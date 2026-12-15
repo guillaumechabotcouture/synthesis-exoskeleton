@@ -10,12 +10,38 @@ from pathlib import Path
 from exoskeleton.audit import audit_studies_registry
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
+from exoskeleton.rag import HybridRAG, make_openai_embed_fn
+from exoskeleton.review import (
+    CriticSpec,
+    format_review_digest,
+    merge_critiques_yaml,
+    run_blind_review_panel,
+)
+
+
+def _parse_critic_specs(raw_specs: list[str]) -> list[CriticSpec]:
+    """Parse `provider:role` or `provider:role:model` strings into CriticSpec objects."""
+    specs: list[CriticSpec] = []
+    for idx, token in enumerate(raw_specs, start=1):
+        parts = [p.strip() for p in token.split(":")]
+        provider = parts[0]
+        role = parts[1] if len(parts) >= 2 and parts[1] else "contrarian"
+        model = parts[2] if len(parts) >= 3 and parts[2] else None
+        specs.append(
+            CriticSpec(
+                name=f"{provider}-{role}-{idx}",
+                provider=provider,
+                role=role,
+                model=model,
+            )
+        )
+    return specs
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="exoskeleton",
-        description="Minimal living-synthesis ledger validator, study auditor, and release differ.",
+        description="Minimal living-synthesis validator, auditor, incremental RAG, multi-LLM reviewer, and differ.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -31,6 +57,36 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("prev_snapshot", help="Previous snapshot JSON.")
     p_diff.add_argument("curr_snapshot", help="Current snapshot JSON.")
     p_diff.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON instead of Markdown.")
+
+    p_ri = sub.add_parser("rag-index", help="Incrementally index local documents into SQLite FTS5 (+ optional embeddings).")
+    p_ri.add_argument("index_dir", help="Local directory for SQLite index and embedding cache.")
+    p_ri.add_argument("sources", nargs="+", help="Files or directories (.md, .txt, .pdf) to ingest.")
+    p_ri.add_argument("--openai-embed", action="store_true", help="Also compute incremental OpenAI embeddings.")
+    p_ri.add_argument("--embed-model", default="text-embedding-3-large", help="Embedding model name.")
+
+    p_rq = sub.add_parser("rag-query", help="Query a local HybridRAG index.")
+    p_rq.add_argument("index_dir", help="Local directory containing corpus.sqlite.")
+    p_rq.add_argument("queries", nargs="+", help="One or more query strings (fused via RRF).")
+    p_rq.add_argument("-k", "--top-k", type=int, default=8, help="Number of results to return.")
+    p_rq.add_argument("--openai-embed", action="store_true", help="Fuse OpenAI dense similarity with BM25.")
+    p_rq.add_argument("--embed-model", default="text-embedding-3-large", help="Embedding model name.")
+
+    p_rev = sub.add_parser("review", help="Run independent fresh-context multi-LLM critics on a draft.")
+    p_rev.add_argument("draft_path", help="Path to draft Markdown document to critique.")
+    p_rev.add_argument(
+        "--context",
+        nargs="*",
+        default=[],
+        help="Optional grounded context files (e.g. studies_audit.json, claims.yaml).",
+    )
+    p_rev.add_argument(
+        "--critics",
+        nargs="+",
+        required=True,
+        help="Specs as provider:role or provider:role:model (e.g. claude:evidence_skeptic codex:quantitative_auditor).",
+    )
+    p_rev.add_argument("--critiques-yaml", help="Optional local critiques.yaml to ratchet-append findings into.")
+    p_rev.add_argument("--digest-out", help="Optional path to write Markdown review digest.")
 
     args = parser.parse_args(argv)
 
@@ -62,11 +118,48 @@ def main(argv: list[str] | None = None) -> int:
         prev = json.loads(Path(args.prev_snapshot).read_text(encoding="utf-8"))
         curr = json.loads(Path(args.curr_snapshot).read_text(encoding="utf-8"))
         d = diff_snapshots(prev, curr)
-        if args.as_json:
-            print(json.dumps(d, indent=2))
-        else:
-            print(format_diff_markdown(d))
+        print(json.dumps(d, indent=2) if args.as_json else format_diff_markdown(d))
         return 0
+
+    if args.command == "rag-index":
+        embed_fn = make_openai_embed_fn(model=args.embed_model) if args.openai_embed else None
+        rag = HybridRAG(args.index_dir)
+        try:
+            stats = rag.index_paths(args.sources, embed_fn=embed_fn)
+        finally:
+            rag.close()
+        print(json.dumps(stats, indent=2))
+        return 0
+
+    if args.command == "rag-query":
+        embed_fn = make_openai_embed_fn(model=args.embed_model) if args.openai_embed else None
+        rag = HybridRAG(args.index_dir)
+        try:
+            hits = rag.query(args.queries, top_k=args.top_k, embed_fn=embed_fn)
+        finally:
+            rag.close()
+        print(json.dumps(hits, indent=2))
+        return 0
+
+    if args.command == "review":
+        draft_text = Path(args.draft_path).read_text(encoding="utf-8")
+        ctx_parts = []
+        for cp in args.context:
+            p = Path(cp)
+            ctx_parts.append(f"--- {p.name} ---\n{p.read_text(encoding='utf-8')}")
+        context_text = "\n\n".join(ctx_parts) if ctx_parts else "(no extra context files supplied)"
+        specs = _parse_critic_specs(args.critics)
+        results = run_blind_review_panel(draft_text, context_text, specs)
+        digest = format_review_digest(results)
+        if args.critiques_yaml:
+            merge_stats = merge_critiques_yaml(args.critiques_yaml, results)
+            print(f"[exoskeleton review] Merged critiques: {merge_stats}", file=sys.stderr)
+        if args.digest_out:
+            Path(args.digest_out).write_text(digest, encoding="utf-8")
+            print(f"[exoskeleton review] Wrote digest to {args.digest_out}", file=sys.stderr)
+        else:
+            print(digest)
+        return 0 if all(r.ok for r in results) else 1
 
     return 2
 

@@ -11,6 +11,15 @@ from exoskeleton.audit import audit_studies_registry, audit_study_dir
 from exoskeleton.cli import main as cli_main
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
+from exoskeleton.rag import HybridRAG, normalize_ligatures
+from exoskeleton.review import (
+    CriticSpec,
+    extract_findings,
+    format_review_digest,
+    merge_critiques_yaml,
+    parse_codex_jsonl,
+    run_blind_review_panel,
+)
 
 
 def _write_synthetic_ledger(root: Path) -> None:
@@ -132,7 +141,7 @@ def test_audit_study_dir_and_registry(tmp_path: Path) -> None:
     (out / "scenarios.csv").write_text(
         "scenario,metric,point,ci_low,ci_high\n"
         "arm_a,cost_usd,100.0,80.0,120.0\n"
-        "arm_b,cost_usd,200.0,250.0,180.0\n",  # deliberate bad CrI
+        "arm_b,cost_usd,200.0,250.0,180.0\n",
         encoding="utf-8",
     )
     (out / "governance_appendix.md").write_text(
@@ -187,3 +196,132 @@ def test_snapshot_diff_and_cli(tmp_path: Path) -> None:
 
     assert cli_main(["validate", str(tmp_path)]) == 0
     assert cli_main(["diff", str(s1_path), str(s2_path)]) == 0
+
+
+def test_incremental_hybrid_rag_ligatures_and_cache(tmp_path: Path) -> None:
+    assert normalize_ligatures("e\ufb03ciency and \ufb02ow \ufb01lter") == "efficiency and flow filter"
+
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "paper_alpha.md").write_text(
+        "Solar microgrids improve reliability and e\ufb03ciency in remote grids.", encoding="utf-8"
+    )
+    (docs / "paper_beta.md").write_text(
+        "Battery storage lowers peak congestion costs in urban feeders.", encoding="utf-8"
+    )
+
+    embed_calls: list[int] = []
+
+    def fake_embed(texts: list[str]) -> list[list[float]]:
+        embed_calls.append(len(texts))
+        vecs = []
+        for t in texts:
+            tl = t.lower()
+            vecs.append(
+                [
+                    1.0 if ("solar" in tl or "efficiency" in tl) else 0.1,
+                    1.0 if ("battery" in tl or "congestion" in tl) else 0.1,
+                ]
+            )
+        return vecs
+
+    idx_dir = tmp_path / "rag_idx"
+    rag = HybridRAG(idx_dir)
+    try:
+        s1 = rag.index_paths([docs], embed_fn=fake_embed)
+        assert s1["docs_indexed"] == 2
+        assert s1["chunks_embedded"] == 2
+        assert s1["chunks_reused"] == 0
+
+        # Re-indexing unchanged files should reuse 100% of cached embeddings ($0 recompute)
+        s2 = rag.index_paths([docs], embed_fn=fake_embed)
+        assert s2["docs_indexed"] == 0
+        assert s2["docs_skipped"] == 2
+        assert s2["chunks_embedded"] == 0
+        assert s2["chunks_reused"] == 2
+
+        hits = rag.query(["solar efficiency"], top_k=2, embed_fn=fake_embed)
+        assert hits[0]["doc_id"] == "paper_alpha"
+        assert hits[0]["dense_sim"] is not None
+        assert "efficiency" in hits[0]["text"]
+    finally:
+        rag.close()
+
+    # CLI BM25-only round-trip works completely offline without API keys
+    assert cli_main(["rag-index", str(tmp_path / "cli_idx"), str(docs)]) == 0
+    assert cli_main(["rag-query", str(tmp_path / "cli_idx"), "battery congestion"]) == 0
+
+
+def test_blind_multi_llm_review_and_ratchet_merge(tmp_path: Path) -> None:
+    codex_stdout = "\n".join(
+        [
+            json.dumps({"type": "thread.started"}),
+            json.dumps(
+                {
+                    "type": "item.completed",
+                    "item": {
+                        "type": "agent_message",
+                        "text": '```json\n{"findings": [{"severity": "pivotal", "targets": ["C1"], '
+                        '"summary": "Missing sensitivity check on parameter P.", '
+                        '"evidence_basis": "Table 2", "suggested_fix": "Downgrade tier."}]}\n```',
+                    },
+                }
+            ),
+        ]
+    )
+    extracted = extract_findings(parse_codex_jsonl(codex_stdout))
+    assert len(extracted) == 1
+    assert extracted[0]["severity"] == "pivotal"
+
+    seen_prompts: dict[str, str] = {}
+
+    def mock_a(prompt: str, spec: CriticSpec) -> str:
+        seen_prompts[spec.name] = prompt
+        return '```json\n{"findings": [{"severity": "pivotal", "targets": ["C1"], "summary": "Denominator mismatch in Table 1.", "evidence_basis": "Audit JSON", "suggested_fix": "Re-align denominator."}]}\n```'
+
+    def mock_b(prompt: str, spec: CriticSpec) -> str:
+        seen_prompts[spec.name] = prompt
+        return '{"findings": [{"severity": "non_pivotal", "targets": ["C2"], "summary": "Clarify horizon label.", "evidence_basis": "Section 2", "suggested_fix": "Add year range."}]}'
+
+    critics = [
+        CriticSpec(name="critic-a", provider="claude", role="evidence_skeptic"),
+        CriticSpec(name="critic-b", provider="codex", role="quantitative_auditor"),
+    ]
+    results = run_blind_review_panel(
+        draft_text="Synthetic draft claiming C1 and C2.",
+        context_text="Synthetic grounded audit table.",
+        critics=critics,
+        runner_overrides={"critic-a": mock_a, "critic-b": mock_b},
+    )
+    assert all(r.ok for r in results)
+    # Blind isolation: critic-b's prompt never sees critic-a's output
+    assert "Denominator mismatch" not in seen_prompts["critic-b"]
+
+    crit_yaml = tmp_path / "critiques.yaml"
+    crit_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "critiques": [
+                    {
+                        "critique_id": "CR-EXISTING",
+                        "author": "human",
+                        "severity": "pivotal",
+                        "status": "resolved",
+                        "targets": ["C1"],
+                        "summary": "Prior resolved check.",
+                        "resolution": "Fixed in v1.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    m1 = merge_critiques_yaml(crit_yaml, results)
+    assert m1 == {"added": 2, "total": 3}
+    # Re-merging identical panel is idempotent (no duplicates, preserves prior critiques)
+    m2 = merge_critiques_yaml(crit_yaml, results)
+    assert m2 == {"added": 0, "total": 3}
+
+    digest = format_review_digest(results)
+    assert "Denominator mismatch" in digest
+    assert "Clarify horizon label" in digest

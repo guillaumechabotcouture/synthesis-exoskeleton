@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synthesis-exoskeleton"
-version = "0.1.0"
-description = "Living, multi-LLM, reproducible scientific evidence & decision synthesis exoskeleton."
+version = "0.2.0"
+description = "Minimal, living, multi-LLM scientific evidence & decision synthesis exoskeleton."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -13,6 +13,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+rag = [
+    "openai>=1.0",
+    "pypdf>=4.0",
+]
+api = [
+    "openai>=1.0",
+    "anthropic>=0.40",
+]
 dev = [
     "pytest>=8.0",
 ]
