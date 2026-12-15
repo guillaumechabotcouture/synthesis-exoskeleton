@@ -76,7 +76,13 @@ def plot_study_scorecard(
     ax1.invert_yaxis()
     ax1.set_xlabel("Formal Claims Count", fontsize=10)
     ax1.set_title("Formal Epistemic Tier Breakdown", fontsize=11, fontweight="bold")
-    ax1.legend(loc="lower right", frameon=True, fontsize=8.5)
+    ax1.legend(
+        loc="upper center",
+        bbox_to_anchor=(0.5, -0.13),
+        ncol=2,
+        frameon=False,
+        fontsize=8.5,
+    )
     ax1.grid(axis="x", linestyle="--", alpha=0.35)
     ax1.spines["top"].set_visible(False)
     ax1.spines["right"].set_visible(False)
@@ -99,7 +105,7 @@ def plot_study_scorecard(
     if naive_benchmark_wape is not None:
         bm_pct = naive_benchmark_wape * 100.0
         ax2.axvline(bm_pct, color="#b2182b", linestyle="--", linewidth=1.4, label=f"Naive benchmark ({bm_pct:.1f}%)")
-        ax2.legend(loc="lower right", frameon=True, fontsize=8.5)
+        ax2.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), frameon=False, fontsize=8.5)
 
     ax2.set_yticks(y_pos)
     ax2.set_yticklabels([""] * len(study_ids))
@@ -155,7 +161,15 @@ def plot_interval_comparison(
         ax.text(val, -0.55, tlabel, ha="center", va="bottom", fontsize=8.5, color="#444444")
 
     if log_scale:
+        from matplotlib.ticker import FuncFormatter
+
         ax.set_xscale("log")
+        ax.xaxis.set_major_formatter(
+            FuncFormatter(lambda x, _: f"{x:,.0f}" if x >= 1 else f"{x:g}")
+        )
+        max_hi = max(float(it.get("high", it["point"])) for it in items)
+        min_lo = min(float(it.get("low", it["point"])) for it in items)
+        ax.set_xlim(max(1e-3, min_lo * 0.65), max_hi * 4.5)
     ax.set_yticks(y_pos)
     ax.set_yticklabels(labels, fontsize=9.5)
     ax.invert_yaxis()
