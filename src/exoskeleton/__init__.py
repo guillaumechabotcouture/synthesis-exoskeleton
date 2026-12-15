@@ -1,8 +1,15 @@
 """Synthesis Exoskeleton — minimal, domain-agnostic core."""
 
 from exoskeleton.audit import audit_studies_registry, audit_study_dir
+from exoskeleton.charts import (
+    generate_standard_charts,
+    plot_interval_comparison,
+    plot_observed_vs_predicted,
+    plot_study_scorecard,
+)
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
+from exoskeleton.publish import build_release_zip, compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, chunk_text, make_openai_embed_fn, normalize_ligatures
 from exoskeleton.review import (
     CriticResult,
@@ -22,17 +29,24 @@ __all__ = [
     "audit_studies_registry",
     "audit_study_dir",
     "build_critic_prompt",
+    "build_release_zip",
     "chunk_text",
+    "compile_docx",
     "diff_snapshots",
     "export_snapshot",
     "extract_findings",
     "format_diff_markdown",
     "format_review_digest",
+    "generate_standard_charts",
     "load_ledger",
     "make_openai_embed_fn",
     "merge_critiques_yaml",
     "normalize_ligatures",
     "parse_codex_jsonl",
+    "plot_interval_comparison",
+    "plot_observed_vs_predicted",
+    "plot_study_scorecard",
+    "publish_release",
     "run_blind_review_panel",
     "validate_ledger",
 ]

@@ -33,7 +33,19 @@ exoskeleton review /path/to/draft.md \
   --critiques-yaml /path/to/ledger/critiques.yaml \
   --digest-out /path/to/derived/REVIEW_DIGEST.md
 
-# 4. Validate ledger & diff against previous snapshot
+# 4. Generate 300-DPI synthesis figures + Human-Reader Brief (MD + DOCX + ZIP) + Diff
+exoskeleton charts /path/to/derived/figures \
+  --studies-audit /path/to/derived/studies_audit.json \
+  --chart-specs /path/to/ledger/chart_specs.yaml
+
+exoskeleton publish /path/to/ledger /path/to/releases/v2 \
+  --studies-audit /path/to/derived/studies_audit.json \
+  --narrative /path/to/ledger/narrative.yaml \
+  --figures-dir /path/to/derived/figures \
+  --brief-stem WORKING_GROUP_BRIEF_v2_READER \
+  --docx \
+  --zip-out /path/to/releases/WorkingGroup_Packet_v2.zip
+
 exoskeleton validate /path/to/ledger --snapshot-out /path/to/snapshots/v2.json
 exoskeleton diff /path/to/snapshots/v1.json /path/to/snapshots/v2.json
 ```
@@ -50,6 +62,8 @@ synthesis-exoskeleton/
 │   ├── audit.py                # Deterministic study-output & CSV integrity auditor
 │   ├── rag.py                  # Incremental ligature-normalized SQLite FTS5 + dense RRF RAG
 │   ├── review.py               # Fresh-context multi-LLM critic panel + ratchet merge
+│   ├── charts.py               # Reusable 300-DPI data-driven synthesis charts
+│   ├── publish.py              # v5-style Master Brief, 4-Axis Evidence Packets, DOCX & ZIP
 │   ├── diff.py                 # Human-readable diff between release snapshots
 │   └── cli.py                  # CLI entrypoint (`exoskeleton`)
 └── tests/

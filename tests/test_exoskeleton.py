@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import shutil
+import zipfile
 from pathlib import Path
 
+import pytest
 import yaml
 
 from exoskeleton.audit import audit_studies_registry, audit_study_dir
 from exoskeleton.cli import main as cli_main
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
+from exoskeleton.publish import publish_release
 from exoskeleton.rag import HybridRAG, normalize_ligatures
 from exoskeleton.review import (
     CriticSpec,
@@ -325,3 +329,118 @@ def test_blind_multi_llm_review_and_ratchet_merge(tmp_path: Path) -> None:
     digest = format_review_digest(results)
     assert "Denominator mismatch" in digest
     assert "Clarify horizon label" in digest
+
+
+def test_publish_v5_reader_packets_docx_and_zip(tmp_path: Path) -> None:
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+
+    # Enrich claims with v5-style human-reader metadata
+    claims = yaml.safe_load((ledger_dir / "claims.yaml").read_text(encoding="utf-8"))
+    claims["claims"][0].update(
+        {
+            "theme": "Core Portfolio",
+            "origin_tag": "new_primary_data",
+            "how_achieved": "Direct cross-tabulation of Survey A.",
+            "why_it_matters": "Prioritizes allocation in Region A.",
+            "range_summary": "10.0 (95% CI 8.0-12.0)",
+        }
+    )
+    claims["claims"][1].update(
+        {
+            "theme": "Candidate Technologies",
+            "origin_tag": "new_model_inference",
+            "how_achieved": "Paired simulation across rival models.",
+            "why_it_matters": "Sets unit-price ceiling.",
+            "key_caveat": "Contradicted by null trial B.",
+        }
+    )
+    (ledger_dir / "claims.yaml").write_text(yaml.safe_dump(claims), encoding="utf-8")
+
+    audit_path = tmp_path / "studies_audit.json"
+    audit_path.write_text(
+        json.dumps(
+            {
+                "sim-01": {
+                    "wave": "w1",
+                    "verify_ok": True,
+                    "study_admission": "admit_scoped",
+                    "posterior_ess": 1100.0,
+                    "posterior_rhat": 1.005,
+                    "holdout_looks": 1,
+                    "holdout_wape": 0.09,
+                    "open_pivotal_count": 0,
+                    "tier_counts": {"high_confidence": 1, "directional_conditional": 1},
+                    "scenarios": {"clean": True},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    narrative_path = tmp_path / "narrative.yaml"
+    narrative_path.write_text(
+        yaml.safe_dump(
+            {
+                "title": "Synthetic Portfolio Working Group Brief",
+                "subtitle": "Illustrated Reader Edition",
+                "executive_summary": "Focus initial funding on Intervention X while testing Z.",
+                "glossary": {"WAPE": "Weighted Absolute Percentage Error"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "release_v1"
+    zip_out = tmp_path / "Synthetic_Packet.zip"
+    has_pandoc = shutil.which("pandoc") is not None
+
+    summary = publish_release(
+        ledger_dir,
+        out_dir,
+        studies_audit_path=audit_path,
+        narrative_path=narrative_path,
+        brief_stem="SYNTHETIC_BRIEF_v1_READER",
+        build_docx=has_pandoc,
+        zip_out=zip_out,
+    )
+    assert summary["ok"] is True
+    assert summary["n_packets"] == 2
+
+    brief_text = Path(summary["brief_md"]).read_text(encoding="utf-8")
+    assert "What Knowledge Is New vs. Pre-Existing" in brief_text
+    assert "[New Primary Data]" in brief_text
+    assert "Claim Evaluation Cards" in brief_text
+    assert "Glossary & Acronym Key" in brief_text
+    assert "Appendix A. Technical Validation & Reproducibility Scorecard" in brief_text
+
+    packet_c1 = (out_dir / "evidence_packets" / "C1.md").read_text(encoding="utf-8")
+    assert "Page-1 Evaluation Scorecard (4 Axes)" in packet_c1
+    assert "1. Evidence Support" in packet_c1
+    assert "4. Decision Usefulness" in packet_c1
+
+    assert zip_out.exists()
+    with zipfile.ZipFile(zip_out) as zf:
+        names = set(zf.namelist())
+        assert "SYNTHETIC_BRIEF_v1_READER.md" in names
+        assert "EVIDENCE_PACKETS_INDEX.md" in names
+        assert "evidence_packets/C1.md" in names
+        if has_pandoc:
+            assert "SYNTHETIC_BRIEF_v1_READER.docx" in names
+
+    # Refuses to publish when an open pivotal critique contradicts a high_confidence claim
+    crits = yaml.safe_load((ledger_dir / "critiques.yaml").read_text(encoding="utf-8"))
+    crits["critiques"].append(
+        {
+            "critique_id": "CR-BLOCK",
+            "author": "critic-b",
+            "severity": "pivotal",
+            "status": "open",
+            "targets": ["C1"],
+            "summary": "Blocking flaw.",
+        }
+    )
+    (ledger_dir / "critiques.yaml").write_text(yaml.safe_dump(crits), encoding="utf-8")
+    with pytest.raises(ValueError, match="ledger validation failed"):
+        publish_release(ledger_dir, tmp_path / "release_blocked")

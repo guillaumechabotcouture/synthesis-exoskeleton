@@ -8,8 +8,10 @@ import sys
 from pathlib import Path
 
 from exoskeleton.audit import audit_studies_registry
+from exoskeleton.charts import generate_standard_charts
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
+from exoskeleton.publish import publish_release
 from exoskeleton.rag import HybridRAG, make_openai_embed_fn
 from exoskeleton.review import (
     CriticSpec,
@@ -21,13 +23,14 @@ from exoskeleton.review import (
 
 def _parse_critic_specs(raw_specs: list[str]) -> list[CriticSpec]:
     """Parse `provider:role` or `provider:role:model` strings into CriticSpec objects."""
-    specs: list[CriticSpec] = []
+    specs: list[str | CriticSpec] = []
+    out: list[CriticSpec] = []
     for idx, token in enumerate(raw_specs, start=1):
         parts = [p.strip() for p in token.split(":")]
         provider = parts[0]
         role = parts[1] if len(parts) >= 2 and parts[1] else "contrarian"
         model = parts[2] if len(parts) >= 3 and parts[2] else None
-        specs.append(
+        out.append(
             CriticSpec(
                 name=f"{provider}-{role}-{idx}",
                 provider=provider,
@@ -35,13 +38,14 @@ def _parse_critic_specs(raw_specs: list[str]) -> list[CriticSpec]:
                 model=model,
             )
         )
-    return specs
+    del specs
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="exoskeleton",
-        description="Minimal living-synthesis validator, auditor, incremental RAG, multi-LLM reviewer, and differ.",
+        description="Minimal living-synthesis validator, auditor, RAG, multi-LLM reviewer, chart builder, and publisher.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -73,20 +77,26 @@ def main(argv: list[str] | None = None) -> int:
 
     p_rev = sub.add_parser("review", help="Run independent fresh-context multi-LLM critics on a draft.")
     p_rev.add_argument("draft_path", help="Path to draft Markdown document to critique.")
-    p_rev.add_argument(
-        "--context",
-        nargs="*",
-        default=[],
-        help="Optional grounded context files (e.g. studies_audit.json, claims.yaml).",
-    )
-    p_rev.add_argument(
-        "--critics",
-        nargs="+",
-        required=True,
-        help="Specs as provider:role or provider:role:model (e.g. claude:evidence_skeptic codex:quantitative_auditor).",
-    )
-    p_rev.add_argument("--critiques-yaml", help="Optional local critiques.yaml to ratchet-append findings into.")
+    p_rev.add_argument("--context", nargs="*", default=[], help="Optional grounded context files.")
+    p_rev.add_argument("--critics", nargs="+", required=True, help="Specs as provider:role[:model].")
+    p_rev.add_argument("--critiques-yaml", help="Optional local critiques.yaml to ratchet-append into.")
     p_rev.add_argument("--digest-out", help="Optional path to write Markdown review digest.")
+
+    p_ch = sub.add_parser("charts", help="Render 300-DPI synthesis figures from audited JSON/YAML.")
+    p_ch.add_argument("out_dir", help="Directory where PNG figures will be written.")
+    p_ch.add_argument("--studies-audit", help="Optional studies_audit.json path.")
+    p_ch.add_argument("--chart-specs", help="Optional chart_specs.yaml path.")
+
+    p_pub = sub.add_parser("publish", help="Render Evidence Packets, v5-style Master Brief, and optional DOCX/ZIP.")
+    p_pub.add_argument("ledger_dir", help="Path to local ledger directory.")
+    p_pub.add_argument("out_dir", help="Output release directory.")
+    p_pub.add_argument("--studies-audit", help="Optional studies_audit.json path.")
+    p_pub.add_argument("--narrative", help="Optional narrative.yaml (title, summary, glossary, captions).")
+    p_pub.add_argument("--rag-hits", help="Optional per-claim RAG hits JSON.")
+    p_pub.add_argument("--figures-dir", help="Optional directory containing PNG figures to embed.")
+    p_pub.add_argument("--brief-stem", default="READOUT_BRIEF", help="Output filename stem (without extension).")
+    p_pub.add_argument("--docx", action="store_true", help="Compile Word .docx via pandoc.")
+    p_pub.add_argument("--zip-out", help="Optional path to write verified .zip release bundle.")
 
     args = parser.parse_args(argv)
 
@@ -143,10 +153,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "review":
         draft_text = Path(args.draft_path).read_text(encoding="utf-8")
-        ctx_parts = []
-        for cp in args.context:
-            p = Path(cp)
-            ctx_parts.append(f"--- {p.name} ---\n{p.read_text(encoding='utf-8')}")
+        ctx_parts = [
+            f"--- {Path(cp).name} ---\n{Path(cp).read_text(encoding='utf-8')}" for cp in args.context
+        ]
         context_text = "\n\n".join(ctx_parts) if ctx_parts else "(no extra context files supplied)"
         specs = _parse_critic_specs(args.critics)
         results = run_blind_review_panel(draft_text, context_text, specs)
@@ -160,6 +169,33 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(digest)
         return 0 if all(r.ok for r in results) else 1
+
+    if args.command == "charts":
+        aud = (
+            json.loads(Path(args.studies_audit).read_text(encoding="utf-8"))
+            if args.studies_audit
+            else None
+        )
+        figs = generate_standard_charts(
+            args.out_dir, studies_audit=aud, chart_specs_path=args.chart_specs
+        )
+        print(json.dumps(figs, indent=2))
+        return 0
+
+    if args.command == "publish":
+        summary = publish_release(
+            args.ledger_dir,
+            args.out_dir,
+            studies_audit_path=args.studies_audit,
+            narrative_path=args.narrative,
+            rag_hits_path=args.rag_hits,
+            figures_dir=args.figures_dir,
+            brief_stem=args.brief_stem,
+            build_docx=args.docx,
+            zip_out=args.zip_out,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
 
     return 2
 
