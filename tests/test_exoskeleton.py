@@ -345,6 +345,19 @@ def test_publish_v5_reader_packets_docx_and_zip(tmp_path: Path) -> None:
             "how_achieved": "Direct cross-tabulation of Survey A.",
             "why_it_matters": "Prioritizes allocation in Region A.",
             "range_summary": "10.0 (95% CI 8.0-12.0)",
+            "derivation_chain": [
+                "Survey A reports anchor = 10.0 [8.0-12.0].",
+                "Comparing against baseline implies 2x gap.",
+            ],
+        }
+    )
+    claims["claims"].append(
+        {
+            "claim_id": "R1",
+            "claim": "Early hypothesis that anchor A was below 2.0.",
+            "tier": "retracted",
+            "superseded_by": "C1",
+            "retraction_or_supersession_reason": "Refuted by Survey A direct measurement.",
         }
     )
     claims["claims"][1].update(
@@ -406,11 +419,13 @@ def test_publish_v5_reader_packets_docx_and_zip(tmp_path: Path) -> None:
         zip_out=zip_out,
     )
     assert summary["ok"] is True
-    assert summary["n_packets"] == 2
+    assert summary["n_packets"] == 3
 
     brief_text = Path(summary["brief_md"]).read_text(encoding="utf-8")
     assert "What Knowledge Is New vs. Pre-Existing" in brief_text
     assert "[New Primary Data]" in brief_text
+    assert "Logical Derivation:" in brief_text
+    assert "Refuted, Retracted & Superseded Claims (Do-Not-Regress Log)" in brief_text
     assert "Claim Evaluation Cards" in brief_text
     assert "Glossary & Acronym Key" in brief_text
     assert "Appendix A. Technical Validation & Reproducibility Scorecard" in brief_text

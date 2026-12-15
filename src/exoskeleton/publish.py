@@ -124,6 +124,21 @@ def _render_evidence_packet(
     if claim.get("what_would_flip_it"):
         lines += [f"**What Would Flip This Conclusion:** {claim['what_would_flip_it']}", ""]
 
+    if claim.get("superseded_by") or claim.get("tier") == "retracted":
+        reason = claim.get("retraction_or_supersession_reason") or claim.get("key_caveat") or "See critiques below."
+        sup_by = f" (superseded by `{claim['superseded_by']}`)" if claim.get("superseded_by") else ""
+        lines += [
+            f"> **[REGRESSION GUARD — RETAINED FOR AUDIT]{sup_by}:** {reason}",
+            "",
+        ]
+
+    deriv = claim.get("derivation_chain") or []
+    if deriv:
+        lines += ["## Logical Derivation Chain", ""]
+        for i, step in enumerate(deriv, start=1):
+            lines.append(f"{i}. {step}")
+        lines.append("")
+
     lines += ["## Supporting Facts & Primary Anchors", ""]
     if sup_facts:
         for f in sup_facts:
@@ -217,6 +232,17 @@ def _render_master_brief(
     if narrative.get("executive_summary"):
         lines += ["## Executive Bottom Line", "", str(narrative["executive_summary"]).strip(), ""]
 
+    active_ids = sorted(
+        cid
+        for cid, c in claims.items()
+        if c.get("tier") != "retracted" and not c.get("superseded_by")
+    )
+    retired_ids = sorted(
+        cid
+        for cid, c in claims.items()
+        if c.get("tier") == "retracted" or c.get("superseded_by")
+    )
+
     # Section 1: What Knowledge Is New vs. Pre-Existing
     lines += [
         "## 1. What Knowledge Is New vs. Pre-Existing (How Achieved & Why It Matters)",
@@ -224,7 +250,7 @@ def _render_master_brief(
         "| Claim ID | Origin | What Was Found (Plain English) | How Achieved | Why It Matters | Confidence |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
-    for cid in sorted(claims):
+    for cid in active_ids:
         c = claims[cid]
         badge = ORIGIN_BADGES.get(str(c.get("origin_tag", "")), str(c.get("origin_tag", "")))
         tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
@@ -249,7 +275,7 @@ def _render_master_brief(
     sec_num = 3 if figures else 2
     lines += [f"## {sec_num}. Claim Evaluation Cards (Grouped by Decision Theme)", ""]
     by_theme: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
-    for cid in sorted(claims):
+    for cid in active_ids:
         by_theme[str(claims[cid].get("theme", "General"))].append((cid, claims[cid]))
 
     for theme, group in by_theme.items():
@@ -270,6 +296,9 @@ def _render_master_brief(
                 lines.append(f"- **Quantitative Range:** {c['range_summary']}")
             if c.get("how_achieved"):
                 lines.append(f"- **How Achieved:** {c['how_achieved']}")
+            if c.get("derivation_chain"):
+                chain_txt = " -> ".join(str(s) for s in c["derivation_chain"])
+                lines.append(f"- **Logical Derivation:** {chain_txt}")
             if c.get("key_caveat"):
                 lines.append(f"- **Key Caveat / Limit:** {c['key_caveat']}")
             if open_cr:
@@ -279,6 +308,28 @@ def _render_master_brief(
                 f"- **Verify & Dig Deeper:** [Open Evidence Packet {cid}](evidence_packets/{cid}.md)"
             )
             lines.append("")
+
+    # Retracted / Superseded Regression Guard Section
+    if retired_ids:
+        sec_num += 1
+        lines += [
+            f"## {sec_num}. Refuted, Retracted & Superseded Claims (Do-Not-Regress Log)",
+            "",
+            "*Retained permanently in the ledger so future modeling waves and AI reviews never re-introduce overturned conclusions.*",
+            "",
+            "| ID | Prior Claim | Status / Superseded By | Why Overturned |",
+            "| --- | --- | --- | --- |",
+        ]
+        for cid in retired_ids:
+            c = claims[cid]
+            st = f"Superseded by `{c['superseded_by']}`" if c.get("superseded_by") else "**Retracted**"
+            why_bad = str(
+                c.get("retraction_or_supersession_reason") or c.get("key_caveat") or "See packet"
+            ).replace("|", "/")
+            lines.append(
+                f"| [{cid}](evidence_packets/{cid}.md) | {str(c['claim']).replace('|', '/')} | {st} | {why_bad} |"
+            )
+        lines.append("")
 
     # Section 4: Open Multi-Model Critiques & Reality Checks
     open_all = [cr for cr in critiques.values() if cr.get("status") in ("open", "dissent")]
