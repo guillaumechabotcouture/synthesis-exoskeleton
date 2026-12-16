@@ -564,11 +564,15 @@ def test_publish_reader_brief_pseudo_bayesian_clean_zip_and_docx_dollars(tmp_pat
         assert "SYNTHETIC_BRIEF_v2_READER.md" in names
         if has_pandoc:
             assert "SYNTHETIC_BRIEF_v2_READER.docx" in names
-            # Verify pandoc -tex_math_dollars kept "$133M/yr" intact (not turned into OMML math!)
+            # Verify styled python-docx output: navy header, zebra shading, cantSplit, literal dollars, zero OMML
             with zipfile.ZipFile(out_dir / "SYNTHETIC_BRIEF_v2_READER.docx") as dz:
                 doc_xml = dz.read("word/document.xml").decode("utf-8")
             assert "$133M/yr" in doc_xml
             assert "$68.1M" in doc_xml
+            assert "m:oMath" not in doc_xml
+            assert 'w:fill="16325C"' in doc_xml
+            assert "<w:tblHeader" in doc_xml
+            assert "<w:cantSplit" in doc_xml
 
 
 def test_charts_manifest_and_inline_figure_anchoring(tmp_path: Path) -> None:

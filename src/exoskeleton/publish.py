@@ -1,21 +1,22 @@
-"""Human-reader synthesis publisher, 4-Axis Evidence Packets, DOCX & ZIP packager.
+"""Human-reader synthesis publisher, 4-Axis Evidence Packets, styled DOCX & ZIP packager.
 
 Renders:
   1. Standalone per-claim Evidence Packets (`evidence_packets/<claim_id>.md`) with a
      standardized Page-1 4-Axis Evaluation Scorecard (Evidence Support, Contradictions,
      Novelty, Decision Usefulness), optional pseudo-Bayesian credence/update log,
-     structured evidence tables, linked notes, and `EVIDENCE_PACKETS_INDEX.md`.
-  2. Master Reader Brief (`READOUT_BRIEF.md`) structured with:
-     - Executive Bottom Line + optional Action Playbook & Confidence Guide
-     - Upfront "What Knowledge Is New vs. Pre-Existing — How Achieved & Why It Matters"
-     - Optional Pre-Existing Confirmed Baseline section
-     - Embedded 300-DPI synthesis figures (inline-anchored via `figures_manifest.json` or grouped)
-     - Themed, written-out plain-English Claim Evaluation Cards with inline provenance badges
-     - Refuted, Retracted & Superseded Claims (Do-Not-Regress Log, with reopen triggers)
-     - Open Critiques, Contradictions & Unresolved Dissents (including `evidence_limited`)
-     - Optional Roadmap & Working-Group Questions + Glossary & Acronym Key
-     - Appendix A: Deterministic Study Validation Scorecard
-  3. Optional `.docx` compilation via `pandoc` (`-tex_math_dollars`) and manifest-verified `.zip`.
+     structured evidence tables, step-by-step derivation chains, linked notes, and
+     `EVIDENCE_PACKETS_INDEX.md`.
+  2. Concise, scannable Master Reader Brief (`READOUT_BRIEF.md`) structured with:
+     - Executive Bottom Line + optional "What Changed Since Previous Version — And Why"
+     - Optional Decision Action Playbook & Confidence/Credence Guide
+     - Compact 4-column "What Knowledge Is New vs. Pre-Existing" table + Confirmed Baseline
+     - Inline-anchored 300-DPI synthesis figures (via `figures_manifest.json`)
+     - Clean 4-bullet Claim Evaluation Cards (grouped by theme, linking to full Evidence Packets)
+     - Compact Do-Not-Regress Log (with explicit reopen triggers) & Open Critiques
+     - Optional Roadmap/Questions + compact Glossary + 6-column Appendix A Scorecard
+  3. Publication-grade `.docx` via `python-docx` (proportional column widths, navy `#16325C`
+     repeating headers, `#F3F6FA` zebra stripes, `cantSplit` rows, `keep_with_next` headings
+     & figures, shaded callouts, `Page X of Y` footer; graceful `pandoc` fallback).
 """
 
 from __future__ import annotations
@@ -80,6 +81,10 @@ _IGNORE_ACRONYMS = {
     "OPEN",
     "RESOLVED",
     "BLOCKED",
+    "AND",
+    "BUT",
+    "NOT",
+    "ONLY",
     "II",
     "III",
     "IV",
@@ -110,6 +115,17 @@ def _md_cell(val: Any) -> str:
     return s.replace("|", r"\|")
 
 
+def _brief_sentence(text: Any, max_chars: int = 165) -> str:
+    """Return a concise single-sentence summary suitable for scannable table cells."""
+    s = " ".join(str(text or "").splitlines()).strip()
+    if len(s) <= max_chars:
+        return s
+    cut = s[: max_chars - 1]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:-") + "..."
+
+
 def _plural(count: int, singular: str, plural: str | None = None) -> str:
     word = singular if count == 1 else (plural or f"{singular}s")
     return f"{count} {word}"
@@ -138,7 +154,7 @@ def _notes_for_target(
 
 
 def _render_evidence_table(table: Any) -> list[str]:
-    """Render an optional per-claim quantitative evidence table (list of row dicts or headers+rows)."""
+    """Render an optional quantitative/summary table (list of row dicts or headers+rows)."""
     if not table:
         return []
     headers: list[str] = []
@@ -321,19 +337,19 @@ def _render_evidence_packet(
         lines += [
             "## Linked Modeling Studies (Deterministic Audit Telemetry)",
             "",
-            "| Study | Relation | Admission | Holdout Looks | Holdout WAPE | Open Pivotal Critics | CSV Clean |",
-            "| --- | --- | --- | --- | --- | --- | --- |",
+            "| Study | Relation | Admission | Holdout WAPE (Looks) | Open Pivotal | CSV Clean |",
+            "| --- | --- | --- | --- | --- | --- |",
         ]
         for sid, rel in [(s, "Supports") for s in sup_studies] + [(s, "Contradicts") for s in con_studies]:
             aud = studies_audit.get(sid, {})
             wape = f"{aud['holdout_wape'] * 100:.1f}%" if aud.get("holdout_wape") is not None else "n/a"
+            looks = aud.get("holdout_looks", "n/a")
             scen_ok = (aud.get("scenarios") or {}).get("clean", "n/a")
             piv = aud.get("open_pivotal_count")
             piv_s = "n/a" if piv is None else str(piv)
             lines.append(
                 f"| `{_md_cell(sid)}` | {rel} | {_md_cell(aud.get('study_admission', 'n/a'))} | "
-                f"{_md_cell(aud.get('holdout_looks', 'n/a'))} | {wape} | "
-                f"{piv_s} | {_md_cell(scen_ok)} |"
+                f"{wape} ({looks}) | {piv_s} | {_md_cell(scen_ok)} |"
             )
         lines.append("")
 
@@ -392,7 +408,7 @@ def _render_evidence_packet(
 
 
 def _render_figure_block(fig_num: int, fig: dict[str, str]) -> list[str]:
-    """Emit a single Markdown image paragraph so Pandoc creates one clean caption (no duplicates)."""
+    """Emit a single Markdown image paragraph so Word renders one crisp figure + caption."""
     caption = str(fig.get("caption") or fig["filename"]).strip()
     return [f"![Figure {fig_num}. {caption}](figures/{fig['filename']})", ""]
 
@@ -433,7 +449,6 @@ def _render_master_brief(
 
     lines = [f"# {title}", "", f"*{subtitle}*", ""]
 
-    # Assign figure numbers deterministically in manifest order
     numbered_figs = [(i, fig) for i, fig in enumerate(figures, start=1)]
     anchored_figs: dict[str, list[tuple[int, dict[str, str]]]] = defaultdict(list)
     unanchored_figs: list[tuple[int, dict[str, str]]] = []
@@ -479,7 +494,7 @@ def _render_master_brief(
                 lines.append("")
         _emit_anchor("after_changes_since_previous")
 
-    # Optional Action Playbook (e.g. Fund Now / Stage / Do Not Act / Measure Next)
+    # Optional Action Playbook
     playbook = narrative.get("decision_playbook")
     if playbook:
         lines += ["## Decision Action Playbook", ""]
@@ -506,30 +521,26 @@ def _render_master_brief(
         if c.get("tier") == "retracted" or c.get("superseded_by")
     )
 
+    # Compact 4-column executive scan matrix (avoids crushed 6-column portrait towers!)
     sec_num = 1
     lines += [
-        f"## {sec_num}. What Knowledge Is New vs. Pre-Existing (How Achieved & Why It Matters)",
+        f"## {sec_num}. What Knowledge Is New vs. Pre-Existing",
         "",
-        "| Claim ID | Origin | Headline Finding | How Achieved | Why It Matters | Confidence |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| ID | Origin & Confidence | Headline Finding | Why It Matters |",
+        "| --- | --- | --- | --- |",
     ]
     for cid in active_ids:
         c = claims[cid]
         badge = ORIGIN_BADGES.get(str(c.get("origin_tag", "")), str(c.get("origin_tag", "")))
         tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
-        if c.get("credence_band"):
-            tier_cell = f"**{tier}** ({_md_cell(c['credence_band'])})"
-        else:
-            tier_cell = f"**{tier}**"
-        headline = _md_cell(c.get("headline") or c["claim"])
-        how = _md_cell(c.get("how_achieved", "See Evidence Packet"))
-        why = _md_cell(c.get("why_it_matters", "See Evidence Packet"))
+        origin_tier = f"{_md_cell(badge)} **{tier}**"
+        headline = _md_cell(c.get("headline") or _brief_sentence(c["claim"], 150))
+        why = _md_cell(c.get("why_short") or _brief_sentence(c.get("why_it_matters", "See Evidence Packet"), 145))
         lines.append(
-            f"| [{cid}](evidence_packets/{cid}.md) | {_md_cell(badge)} | {headline} | {how} | {why} | {tier_cell} |"
+            f"| [{cid}](evidence_packets/{cid}.md) | {origin_tier} | {headline} | {why} |"
         )
     lines.append("")
 
-    # Optional Pre-Existing Confirmed Knowledge block
     pre_existing = narrative.get("pre_existing_confirmed")
     if pre_existing:
         lines += ["### Pre-Existing Knowledge Confirmed (Not Claimed as New)", ""]
@@ -542,7 +553,6 @@ def _render_master_brief(
 
     _emit_anchor("after_new_vs_preexisting")
 
-    # Dedicated Synthesis Figures section for unanchored figures
     if unanchored_figs:
         sec_num += 1
         lines += [f"## {sec_num}. Synthesis Figures", ""]
@@ -550,9 +560,14 @@ def _render_master_brief(
             lines.extend(_render_figure_block(num, fig))
             emitted_fig_nums.add(num)
 
-    # Claim Evaluation Cards (Grouped by Theme)
+    # Clean, airy 4-bullet Claim Evaluation Cards (deep derivations & RAG live in Evidence Packets)
     sec_num += 1
-    lines += [f"## {sec_num}. Claim Evaluation Cards (Grouped by Decision Theme)", ""]
+    lines += [
+        f"## {sec_num}. Claim Evaluation Cards (Grouped by Decision Theme)",
+        "",
+        "*Each card summarizes the claim, quantitative basis, caveats, and decision impact. Full step-by-step derivation chains, pseudo-Bayesian update logs, quantitative tables, and 588-paper corpus citations live in each claim's standalone Evidence Packet (`evidence_packets/<ID>.md`).*",
+        "",
+    ]
     by_theme: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
     for cid in active_ids:
         by_theme[str(claims[cid].get("theme", "General"))].append((cid, claims[cid]))
@@ -569,29 +584,34 @@ def _render_master_brief(
                 for cr in _critiques_for_target(ledger, cid)
                 if str(cr.get("status", "open")).lower() in _UNRESOLVED_CRITIQUE_STATUSES
             ]
-            lines.append(f"#### {cid} {badge} — **{tier}**{cred_suffix}")
+            lines.append(f"#### {cid} {badge} — {tier}{cred_suffix}")
             lines.append("")
             lines.append(f"**Claim:** {c['claim']}")
             lines.append("")
+            basis_parts = []
             if c.get("range_summary"):
-                lines.append(f"- **Quantitative Range:** {c['range_summary']}")
+                basis_parts.append(str(c["range_summary"]))
             if c.get("how_achieved"):
-                lines.append(f"- **How Achieved:** {c['how_achieved']}")
-            if c.get("why_it_matters"):
-                lines.append(f"- **Decision Impact:** {c['why_it_matters']}")
-            if c.get("derivation_chain"):
-                chain_txt = " -> ".join(str(s) for s in c["derivation_chain"])
-                lines.append(f"- **Logical Derivation:** {chain_txt}")
+                basis_parts.append(f"*(How achieved: {c['how_achieved']})*")
+            if basis_parts:
+                lines.append(f"- **Key Numbers & Basis:** {' '.join(basis_parts)}")
+
+            limit_parts = []
             if c.get("key_caveat"):
-                lines.append(f"- **Key Caveat / Limit:** {c['key_caveat']}")
+                limit_parts.append(str(c["key_caveat"]))
             flip = c.get("reopen_or_flip_trigger") or c.get("what_would_flip_it")
             if flip:
-                lines.append(f"- **What Would Flip This:** {flip}")
+                limit_parts.append(f"**What would flip this:** {flip}")
             if open_cr:
-                cr_txt = "; ".join(f"`{cr['critique_id']}` ({cr.get('status')}): {cr['summary']}" for cr in open_cr)
-                lines.append(f"- **Open Critique / Dissent:** {cr_txt}")
+                cr_ids = ", ".join(f"`{cr['critique_id']}` ({cr.get('status')})" for cr in open_cr)
+                limit_parts.append(f"**Open critiques:** {cr_ids} — see Section 4 & Packet.")
+            if limit_parts:
+                lines.append(f"- **Limits & Critiques:** {' '.join(limit_parts)}")
+
+            impact_txt = str(c.get("why_it_matters") or "See Evidence Packet.")
             lines.append(
-                f"- **Verify & Dig Deeper:** [Open Evidence Packet {cid}](evidence_packets/{cid}.md)"
+                f"- **Decision Impact & Full Dossier:** {impact_txt} "
+                f"([Evidence Packet {cid}](evidence_packets/{cid}.md))"
             )
             lines.append("")
             _emit_anchor(f"claim:{cid}")
@@ -599,7 +619,6 @@ def _render_master_brief(
 
     _emit_anchor("after_claims")
 
-    # Any anchored figures whose anchor did not match a section still get emitted cleanly
     leftover_figs = [(num, fig) for num, fig in numbered_figs if num not in emitted_fig_nums]
     if leftover_figs:
         sec_num += 1
@@ -608,24 +627,24 @@ def _render_master_brief(
             lines.extend(_render_figure_block(num, fig))
             emitted_fig_nums.add(num)
 
-    # Retracted / Superseded Do-Not-Regress Log
+    # Compact 4-column Do-Not-Regress Log
     if retired_ids:
         sec_num += 1
         lines += [
-            f"## {sec_num}. Refuted, Retracted & Superseded Claims (Do-Not-Regress Log)",
+            f"## {sec_num}. Refuted & Superseded Claims (Do-Not-Regress Log)",
             "",
-            "*Retained permanently in the ledger so future modeling waves and AI reviews never re-introduce overturned conclusions — while documenting explicit reopen triggers if new primary data overturns our current low credence.*",
+            "*Retained permanently so future waves never re-introduce overturned claims — with explicit reopen triggers if new primary data changes our assessment.*",
             "",
-            "| ID | Prior Claim | Status / Superseded By | Why Overturned | What Would Reopen It |",
-            "| --- | --- | --- | --- | --- |",
+            "| ID | Overturned Claim | Why Overturned | What Would Reopen It |",
+            "| --- | --- | --- | --- |",
         ]
         for cid in retired_ids:
             c = claims[cid]
-            st = f"Superseded by `{c['superseded_by']}`" if c.get("superseded_by") else "**Retracted**"
-            if c.get("credence_band"):
-                st += f" ({_md_cell(c['credence_band'])})"
+            st = f"Superseded by `{c['superseded_by']}`" if c.get("superseded_by") else "Retracted"
+            cred = f" ({c['credence_band']})" if c.get("credence_band") else ""
             why_bad = _md_cell(
-                c.get("retraction_or_supersession_reason") or c.get("key_caveat") or "See packet"
+                f"**{st}{cred}:** "
+                + str(c.get("retraction_or_supersession_reason") or c.get("key_caveat") or "See packet")
             )
             reopen = _md_cell(
                 c.get("reopen_or_flip_trigger")
@@ -633,11 +652,11 @@ def _render_master_brief(
                 or "New primary empirical data refuting the overturn basis."
             )
             lines.append(
-                f"| [{cid}](evidence_packets/{cid}.md) | {_md_cell(c['claim'])} | {st} | {why_bad} | {reopen} |"
+                f"| [{cid}](evidence_packets/{cid}.md) | {_md_cell(c['claim'])} | {why_bad} | {reopen} |"
             )
         lines.append("")
 
-    # Open / Dissent / Evidence-Limited Critiques
+    # Compact 4-column Open Critiques table
     open_all = [
         cr
         for cr in critiques.values()
@@ -648,21 +667,20 @@ def _render_master_brief(
         lines += [
             f"## {sec_num}. Open Critiques, Contradictions & Unresolved Dissents",
             "",
-            "| Critique ID | Status | Author | Severity | Targets | Finding |",
-            "| --- | --- | --- | --- | --- | --- |",
+            "| ID & Status | Targets | Severity | Finding |",
+            "| --- | --- | --- | --- |",
         ]
         for cr in sorted(open_all, key=lambda x: str(x.get("critique_id", ""))):
             tgs = ", ".join(cr.get("targets", [])) or "general"
             if cr.get("link_ref"):
                 tgs += f" ({cr['link_ref']})"
+            id_st = f"`{cr['critique_id']}` ({cr.get('status', 'open')})"
             lines.append(
-                f"| `{_md_cell(cr['critique_id'])}` | {_md_cell(cr.get('status', 'open'))} | "
-                f"{_md_cell(cr.get('author', ''))} | {_md_cell(cr.get('severity', ''))} | "
-                f"{_md_cell(tgs)} | {_md_cell(cr.get('summary', ''))} |"
+                f"| {_md_cell(id_st)} | {_md_cell(tgs)} | "
+                f"{_md_cell(cr.get('severity', ''))} | {_md_cell(cr.get('summary', ''))} |"
             )
         lines.append("")
 
-    # Optional Roadmap & Working-Group Questions
     if narrative.get("roadmap_and_questions"):
         sec_num += 1
         lines += [
@@ -672,7 +690,6 @@ def _render_master_brief(
             "",
         ]
 
-    # Optional Glossary
     glossary = narrative.get("glossary") or {}
     if glossary:
         sec_num += 1
@@ -686,39 +703,419 @@ def _render_master_brief(
             lines.append(f"| **{_md_cell(term)}** | {_md_cell(meaning)} |")
         lines.append("")
 
-    # Appendix A: Deterministic Study Scorecard
+    # Compact 6-column Appendix A Study Scorecard (fits comfortably in portrait!)
     if studies_audit:
         lines += [
             "## Appendix A. Technical Validation & Reproducibility Scorecard",
             "",
-            "| Study | Wave | Verify OK | Admission | ESS / R-hat | Holdout Looks | Holdout WAPE | Open Pivotal Critics | Scenarios Clean |",
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            "| Study (Wave) | Admission | Verify / CSV | ESS / R-hat | Holdout WAPE (Looks) | Open Pivotal |",
+            "| --- | --- | --- | --- | --- | --- |",
         ]
         for sid in sorted(studies_audit):
             a = studies_audit[sid]
+            wave = f" ({a['wave']})" if a.get("wave") else ""
             ess = f"{a['posterior_ess']:.0f}" if a.get("posterior_ess") is not None else "n/a"
             rhat = f"{a['posterior_rhat']:.3f}" if a.get("posterior_rhat") is not None else "n/a"
             wape = f"{a['holdout_wape'] * 100:.1f}%" if a.get("holdout_wape") is not None else "n/a"
-            clean = (a.get("scenarios") or {}).get("clean", "n/a")
+            looks = a.get("holdout_looks", "n/a")
+            v_ok = "Pass" if a.get("verify_ok") else str(a.get("verify_ok"))
+            c_ok = "Clean" if (a.get("scenarios") or {}).get("clean") else "Check"
             piv = a.get("open_pivotal_count")
             piv_s = "n/a" if piv is None else str(piv)
             lines.append(
-                f"| `{_md_cell(sid)}` | {_md_cell(a.get('wave', ''))} | {_md_cell(a.get('verify_ok'))} | "
-                f"{_md_cell(a.get('study_admission', 'n/a'))} | {ess} / {rhat} | "
-                f"{_md_cell(a.get('holdout_looks', 'n/a'))} | {wape} | "
-                f"{piv_s} | {_md_cell(clean)} |"
+                f"| `{_md_cell(sid)}`{wave} | {_md_cell(a.get('study_admission', 'n/a'))} | "
+                f"{v_ok} / {c_ok} | {ess} / {rhat} | {wape} ({looks}) | {piv_s} |"
             )
         lines.append("")
 
     return "\n".join(lines).strip() + "\n"
 
 
+def _split_md_table_row(line: str) -> list[str]:
+    """Split a GFM pipe table row while respecting escaped `\\|` inside cells."""
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|") and not s.endswith(r"\|"):
+        s = s[:-1]
+    cells: list[str] = []
+    buf: list[str] = []
+    i = 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s) and s[i + 1] == "|":
+            buf.append("|")
+            i += 2
+        elif s[i] == "|":
+            cells.append("".join(buf).strip())
+            buf = []
+            i += 1
+        else:
+            buf.append(s[i])
+            i += 1
+    cells.append("".join(buf).strip())
+    return cells
+
+
+def _strip_md_links_and_markup(text: str) -> str:
+    """Convert `[label](href)` to `label` and strip basic markup for length estimation."""
+    no_links = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    return re.sub(r"[`*]", "", no_links)
+
+
+def _compute_proportional_col_widths(rows: list[list[str]], total_inches: float = 7.1) -> list[float]:
+    """Weight table column widths by 85th-percentile visible text length so narrow IDs don't steal space."""
+    ncols = max(len(r) for r in rows)
+    weights: list[float] = []
+    for c in range(ncols):
+        lens = sorted(len(_strip_md_links_and_markup(r[c])) if c < len(r) else 0 for r in rows)
+        p85 = lens[min(len(lens) - 1, int(0.85 * len(lens)))]
+        # Gentle sublinear scaling prevents tiny columns from collapsing and huge ones from starving peers
+        w = max(6.0, float(p85) ** 0.72)
+        weights.append(w)
+
+    min_w = min(0.55, total_inches / max(1, ncols) * 0.6)
+    raw = [total_inches * (w / sum(weights)) for w in weights]
+    clamped = [max(min_w, x) for x in raw]
+    scale = total_inches / sum(clamped)
+    return [x * scale for x in clamped]
+
+
+def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
+    """Render Markdown + embedded PNGs into a publication-grade styled Word `.docx`."""
+    from docx import Document
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.oxml import OxmlElement, parse_xml
+    from docx.oxml.ns import nsdecls, qn
+    from docx.shared import Inches, Pt, RGBColor
+
+    navy = RGBColor(0x16, 0x32, 0x5C)
+    slate = RGBColor(0x2F, 0x45, 0x63)
+    muted = RGBColor(0x55, 0x62, 0x70)
+    dark = RGBColor(0x1F, 0x29, 0x33)
+    link_blue = RGBColor(0x1A, 0x56, 0x99)
+
+    # Match [label](url), **bold**, *italic*, `code`
+    inline_re = re.compile(r"(\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)")
+
+    def _shade_cell(cell, fill_hex: str) -> None:
+        cell._tc.get_or_add_tcPr().append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{fill_hex}"/>'))
+
+    def _set_cell_margins(cell, top: int = 38, bottom: int = 38, left: int = 75, right: int = 75) -> None:
+        tc_mar = OxmlElement("w:tcMar")
+        for side, val in (("top", top), ("bottom", bottom), ("left", left), ("right", right)):
+            node = OxmlElement(f"w:{side}")
+            node.set(qn("w:w"), str(val))
+            node.set(qn("w:type"), "dxa")
+            tc_mar.append(node)
+        cell._tc.get_or_add_tcPr().append(tc_mar)
+
+    def _set_table_borders(tbl) -> None:
+        tblPr = tbl._tbl.tblPr
+        borders = parse_xml(
+            f'<w:tblBorders {nsdecls("w")}>'
+            '  <w:top w:val="single" w:sz="6" w:space="0" w:color="16325C"/>'
+            '  <w:bottom w:val="single" w:sz="6" w:space="0" w:color="16325C"/>'
+            '  <w:insideH w:val="single" w:sz="4" w:space="0" w:color="D0D7DE"/>'
+            '  <w:insideV w:val="single" w:sz="4" w:space="0" w:color="E5E9F0"/>'
+            '  <w:left w:val="none"/><w:right w:val="none"/>'
+            "</w:tblBorders>"
+        )
+        tblPr.append(borders)
+
+    def _add_page_number_footer(sec) -> None:
+        footer = sec.footer
+        p = footer.paragraphs[0]
+        p.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        p.paragraph_format.space_before = Pt(0)
+        p.paragraph_format.space_after = Pt(0)
+        for text, fld in (("Page ", None), (None, "PAGE"), (" of ", None), (None, "NUMPAGES")):
+            r = p.add_run(text or "")
+            r.font.name, r.font.size, r.font.color.rgb = "Calibri", Pt(8.5), muted
+            if fld:
+                fld_begin = OxmlElement("w:fldChar")
+                fld_begin.set(qn("w:fldCharType"), "begin")
+                instr = OxmlElement("w:instrText")
+                instr.set(qn("xml:space"), "preserve")
+                instr.text = f" {fld} "
+                fld_end = OxmlElement("w:fldChar")
+                fld_end.set(qn("w:fldCharType"), "end")
+                r._r.append(fld_begin)
+                r._r.append(instr)
+                r._r.append(fld_end)
+
+    def _add_runs(p, text: str, base_pt: float = 9.8, color=dark, bold_default: bool = False) -> None:
+        for part in inline_re.split(text):
+            if not part:
+                continue
+            if part.startswith("[") and "](" in part and part.endswith(")"):
+                lbl = part[1 : part.index("](")]
+                r = p.add_run(lbl)
+                r.bold, r.font.name, r.font.size, r.font.color.rgb = True, "Calibri", Pt(base_pt), link_blue
+                continue
+            if part.startswith("`") and part.endswith("`"):
+                r = p.add_run(part[1:-1])
+                r.font.name, r.font.size, r.font.color.rgb = "Menlo", Pt(max(7.8, base_pt - 1.0)), slate
+                r.bold = bold_default
+                continue
+            bold = part.startswith("**") and part.endswith("**")
+            ital = (not bold) and part.startswith("*") and part.endswith("*")
+            inner = part[2:-2] if bold else (part[1:-1] if ital else part)
+            # Recursively strip nested backticks inside bold/italic spans cleanly
+            if (bold or ital) and "`" in inner:
+                for sub in re.split(r"(`[^`]+`)", inner):
+                    if not sub:
+                        continue
+                    r = p.add_run(sub[1:-1] if (sub.startswith("`") and sub.endswith("`")) else sub)
+                    r.bold = bold or bold_default
+                    r.italic = ital
+                    r.font.name = "Menlo" if (sub.startswith("`") and sub.endswith("`")) else "Calibri"
+                    r.font.size = Pt(max(7.8, base_pt - 0.8) if sub.startswith("`") else base_pt)
+                    r.font.color.rgb = color
+                continue
+            r = p.add_run(inner)
+            r.bold = bold or bold_default
+            r.italic = ital
+            r.font.name, r.font.size, r.font.color.rgb = "Calibri", Pt(base_pt), color
+
+    def _para(doc, sb: float, sa: float, *, style: str | None = None, align=None, line_sp: float = 1.12):
+        p = doc.add_paragraph(style=style) if style else doc.add_paragraph()
+        p.paragraph_format.space_before = Pt(sb)
+        p.paragraph_format.space_after = Pt(sa)
+        p.paragraph_format.line_spacing = line_sp
+        if align is not None:
+            p.alignment = align
+        return p
+
+    def _add_table(doc, t_lines: list[str], usable_w: float = 7.1) -> None:
+        rows: list[list[str]] = []
+        for ln in t_lines:
+            if ln.strip().startswith("|"):
+                cells = _split_md_table_row(ln)
+                if not all(re.fullmatch(r":?-+:?", c.replace(" ", "")) for c in cells if c):
+                    rows.append(cells)
+        if not rows:
+            return
+        ncols = max(len(r) for r in rows)
+        col_widths = _compute_proportional_col_widths(rows, total_inches=usable_w)
+        font_pt = 8.2 if ncols >= 4 else 8.6
+
+        tbl = doc.add_table(rows=len(rows), cols=ncols)
+        tbl.alignment = WD_TABLE_ALIGNMENT.CENTER
+        tbl.autofit = False
+        _set_table_borders(tbl)
+
+        # Explicitly pin table width + fixed layout + tblGrid so Word honors our proportional widths
+        tblPr = tbl._tbl.tblPr
+        tblW = OxmlElement("w:tblW")
+        tblW.set(qn("w:w"), str(int(round(usable_w * 1440))))
+        tblW.set(qn("w:type"), "dxa")
+        tblPr.append(tblW)
+        tblLayout = OxmlElement("w:tblLayout")
+        tblLayout.set(qn("w:type"), "fixed")
+        tblPr.append(tblLayout)
+
+        tblGrid = tbl._tbl.tblGrid
+        if tblGrid is not None:
+            for old in list(tblGrid):
+                tblGrid.remove(old)
+            for w_in in col_widths:
+                gc = OxmlElement("w:gridCol")
+                gc.set(qn("w:w"), str(int(round(w_in * 1440))))
+                tblGrid.append(gc)
+
+        for r_idx, r_data in enumerate(rows):
+            row = tbl.rows[r_idx]
+            trPr = row._tr.get_or_add_trPr()
+            trPr.append(OxmlElement("w:cantSplit"))
+            if r_idx == 0:
+                trPr.append(OxmlElement("w:tblHeader"))
+            for c_idx in range(ncols):
+                val = r_data[c_idx] if c_idx < len(r_data) else ""
+                cell = row.cells[c_idx]
+                w_dxa = int(round(col_widths[c_idx] * 1440))
+                tcW = OxmlElement("w:tcW")
+                tcW.set(qn("w:w"), str(w_dxa))
+                tcW.set(qn("w:type"), "dxa")
+                tcPr = cell._tc.get_or_add_tcPr()
+                for existing_w in tcPr.findall(qn("w:tcW")):
+                    tcPr.remove(existing_w)
+                tcPr.append(tcW)
+
+                cell.text = ""
+                p = cell.paragraphs[0]
+                p.paragraph_format.space_before = Pt(1.5)
+                p.paragraph_format.space_after = Pt(1.5)
+                p.paragraph_format.line_spacing = 1.08
+                if r_idx == 0:
+                    _shade_cell(cell, "16325C")
+                    clean_h = _strip_md_links_and_markup(val)
+                    r = p.add_run(clean_h)
+                    r.bold, r.font.name, r.font.size, r.font.color.rgb = (
+                        True,
+                        "Calibri",
+                        Pt(font_pt),
+                        RGBColor(0xFF, 0xFF, 0xFF),
+                    )
+                else:
+                    if r_idx % 2 == 0:
+                        _shade_cell(cell, "F3F6FA")
+                    _add_runs(p, val, base_pt=font_pt, color=dark)
+                _set_cell_margins(cell)
+        _para(doc, 0, 4)
+
+    base_dir = md_path.parent.resolve()
+    lines = md_path.read_text(encoding="utf-8").splitlines()
+
+    doc = Document()
+    usable_w = 7.1
+    for sec in doc.sections:
+        sec.page_width = Inches(8.5)
+        sec.page_height = Inches(11.0)
+        sec.top_margin = sec.bottom_margin = Inches(0.65)
+        sec.left_margin = sec.right_margin = Inches(0.70)
+        _add_page_number_footer(sec)
+
+    normal = doc.styles["Normal"]
+    normal.font.name, normal.font.size, normal.font.color.rgb = "Calibri", Pt(9.8), dark
+
+    heading_specs = {
+        1: (15.5, 4, 4, navy),
+        2: (12.5, 10, 3, navy),
+        3: (10.8, 7, 2, slate),
+        4: (10.0, 6, 1.5, navy),
+    }
+
+    i = 0
+    while i < len(lines):
+        raw_ln = lines[i]
+        s = raw_ln.strip()
+        if not s or s == "---":
+            i += 1
+            continue
+
+        m_img = re.match(r"^!\[([^\]]*)\]\(([^)]+)\)", s)
+        if m_img:
+            cap, rel = m_img.group(1).strip(), m_img.group(2).strip()
+            img_p = (base_dir / rel).resolve()
+            if img_p.is_file() and (base_dir in img_p.parents or img_p == base_dir):
+                p_img = _para(doc, 5, 2, align=WD_ALIGN_PARAGRAPH.CENTER, line_sp=1.0)
+                p_img.paragraph_format.keep_with_next = True
+                p_img.add_run().add_picture(str(img_p), width=Inches(6.75))
+                if cap:
+                    p_cap = _para(doc, 0, 7, align=WD_ALIGN_PARAGRAPH.CENTER, line_sp=1.08)
+                    r = p_cap.add_run(cap)
+                    r.italic, r.font.name, r.font.size, r.font.color.rgb = True, "Calibri", Pt(8.5), muted
+            i += 1
+            continue
+
+        if s.startswith("|") and i + 1 < len(lines) and lines[i + 1].strip().startswith("|"):
+            t_lines: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                t_lines.append(lines[i])
+                i += 1
+            _add_table(doc, t_lines, usable_w=usable_w)
+            continue
+
+        m_h = re.match(r"^(#{1,4})\s+(.*)$", s)
+        if m_h:
+            lvl = len(m_h.group(1))
+            sz, sb, sa, col = heading_specs[lvl]
+            p = _para(doc, sb, sa, line_sp=1.08)
+            p.paragraph_format.keep_with_next = True
+            _add_runs(p, m_h.group(2).strip(), base_pt=sz, color=col, bold_default=True)
+            if lvl == 2:
+                # Subtle navy underline accent beneath H2 section headers
+                pPr = p._p.get_or_add_pPr()
+                pPr.append(
+                    parse_xml(
+                        f'<w:pBdr {nsdecls("w")}>'
+                        '  <w:bottom w:val="single" w:sz="6" w:space="2" w:color="D0D7DE"/>'
+                        "</w:pBdr>"
+                    )
+                )
+            i += 1
+            continue
+
+        if s.startswith(">"):
+            q_lines: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith(">"):
+                q_lines.append(lines[i].strip().lstrip(">").strip())
+                i += 1
+            p = _para(doc, 3, 5, line_sp=1.12)
+            p.paragraph_format.left_indent = Inches(0.22)
+            p.paragraph_format.right_indent = Inches(0.15)
+            pPr = p._p.get_or_add_pPr()
+            pPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="F3F6FA"/>'))
+            pPr.append(
+                parse_xml(
+                    f'<w:pBdr {nsdecls("w")}>'
+                    '  <w:left w:val="single" w:sz="18" w:space="8" w:color="16325C"/>'
+                    "</w:pBdr>"
+                )
+            )
+            _add_runs(p, " ".join(q_lines), base_pt=9.3, color=slate)
+            continue
+
+        m_b = re.match(r"^(\s*)[-*]\s+(.*)$", raw_ln)
+        if m_b:
+            indent_spaces = len(m_b.group(1))
+            p = _para(doc, 1, 2, style="List Bullet", line_sp=1.10)
+            if indent_spaces >= 2:
+                p.paragraph_format.left_indent = Inches(0.45)
+            _add_runs(p, m_b.group(2).strip(), base_pt=9.4, color=dark)
+            i += 1
+            continue
+
+        m_n = re.match(r"^(\s*)(\d+)\.\s+(.*)$", raw_ln)
+        if m_n:
+            p = _para(doc, 1.5, 2.5, style="List Number", line_sp=1.10)
+            _add_runs(p, m_n.group(3).strip(), base_pt=9.6, color=dark)
+            i += 1
+            continue
+
+        para_lines = [s]
+        i += 1
+        while i < len(lines):
+            nxt_raw = lines[i]
+            nxt = nxt_raw.strip()
+            if (
+                not nxt
+                or nxt == "---"
+                or nxt.startswith(("#", "|", ">", "!["))
+                or re.match(r"^\s*[-*]\s+", nxt_raw)
+                or re.match(r"^\s*\d+\.\s+", nxt_raw)
+            ):
+                break
+            para_lines.append(nxt)
+            i += 1
+        _add_runs(_para(doc, 2, 4, line_sp=1.12), " ".join(para_lines), base_pt=9.8, color=dark)
+
+    docx_path.parent.mkdir(parents=True, exist_ok=True)
+    doc.save(str(docx_path))
+    return docx_path
+
+
 def compile_docx(md_path: Path | str, docx_path: Path | str) -> Path:
-    """Compile a Markdown brief with embedded figures to Word `.docx` using pandoc."""
+    """Compile a Markdown brief with embedded figures into a publication-grade `.docx`.
+
+    Prefers the built-in styled `python-docx` renderer (proportional column widths, navy
+    repeating headers, zebra striping, compact typography, page numbers); falls back cleanly
+    to `pandoc` (`-tex_math_dollars`) if `python-docx` is not installed.
+    """
     src = Path(md_path)
     dst = Path(docx_path)
+    try:
+        import docx as _docx  # noqa: F401
+
+        return _compile_docx_styled_python_docx(src, dst)
+    except ImportError:
+        pass
+
     if shutil.which("pandoc") is None:
-        raise RuntimeError("pandoc not found on PATH; cannot compile .docx")
+        raise RuntimeError(
+            "Neither python-docx nor pandoc is available; install `python-docx` or `pandoc`."
+        )
     dst.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         "pandoc",
@@ -829,7 +1226,7 @@ def publish_release(
     build_docx: bool = False,
     zip_out: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Validate ledger, render Evidence Packets + Master Brief + optional DOCX/ZIP."""
+    """Validate ledger, render Evidence Packets + Master Brief + optional styled DOCX/ZIP."""
     safe_stem = _safe_filename_stem(brief_stem, "brief_stem")
     ledger = load_ledger(ledger_dir)
     errors = validate_ledger(ledger)
@@ -871,7 +1268,6 @@ def publish_release(
     packets_dir.mkdir(parents=True, exist_ok=True)
     release_files: list[Path] = []
 
-    # Copy figures strictly from figures_dir (failing loudly if explicit path is missing)
     figures_manifest: list[dict[str, str]] = []
     if figures_dir is not None:
         fdir = Path(figures_dir)
@@ -881,7 +1277,6 @@ def publish_release(
         dst_figs = dest / "figures"
         dst_figs.mkdir(parents=True, exist_ok=True)
         active_fig_names = {f["filename"] for f in figures_manifest}
-        # Clean stale PNGs in destination if distinct from source
         if fdir.resolve() != dst_figs.resolve():
             for old_png in dst_figs.glob("*.png"):
                 if old_png.name not in active_fig_names:
@@ -893,13 +1288,12 @@ def publish_release(
                 shutil.copy2(src_img, dst_img)
             release_files.append(dst_img)
 
-    # 1. Render per-claim Evidence Packets + Index (and clean stale packet files)
     claims = ledger.get("claims", {})
     expected_packet_names: set[str] = set()
     index_lines = [
         "# Evidence Packets Index",
         "",
-        "| Claim ID | Theme | Origin | Confidence Tier | Full Claim | Packet |",
+        "| Claim ID | Theme | Origin | Confidence Tier | Headline / Claim | Packet |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
     for cid in sorted(claims):
@@ -917,7 +1311,7 @@ def publish_release(
         tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
         index_lines.append(
             f"| `{_md_cell(cid)}` | {_md_cell(c.get('theme', ''))} | {_md_cell(badge)} | "
-            f"**{tier}** | {_md_cell(c['claim'])} | [{pkt_name}](evidence_packets/{pkt_name}) |"
+            f"**{tier}** | {_md_cell(c.get('headline') or c['claim'])} | [{pkt_name}](evidence_packets/{pkt_name}) |"
         )
     for stale_md in packets_dir.glob("*.md"):
         if stale_md.name not in expected_packet_names:
@@ -927,7 +1321,6 @@ def publish_release(
     index_path.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
     release_files.append(index_path)
 
-    # 2. Render Master Brief
     brief_md = _render_master_brief(ledger, studies_audit, narrative, figures_manifest)
     brief_path = dest / f"{safe_stem}.md"
     brief_path.write_text(brief_md, encoding="utf-8")
@@ -937,7 +1330,6 @@ def publish_release(
         brief_md, narrative.get("glossary") or {}, set(claims.keys())
     )
 
-    # 3. Optional DOCX + manifest-only verified ZIP
     docx_path: Path | None = None
     if build_docx:
         docx_path = compile_docx(brief_path, dest / f"{safe_stem}.docx")
