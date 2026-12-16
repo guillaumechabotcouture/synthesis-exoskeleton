@@ -332,8 +332,14 @@ def plot_observed_vs_predicted(
             ax.set_yticklabels([str(c["label"]) for c in checks], fontsize=9.5)
             ax.invert_yaxis()
             ax.set_xlabel(xlabel, fontsize=10)
-            ax.set_title(title, fontsize=12, fontweight="bold")
-            ax.legend(loc="best", frameon=True, fontsize=8.5)
+            ax.set_title(title, fontsize=12, fontweight="bold", pad=12)
+            ax.legend(
+                loc="upper center",
+                bbox_to_anchor=(0.5, -0.16),
+                ncol=2,
+                frameon=False,
+                fontsize=8.5,
+            )
             ax.grid(axis="x", linestyle="--", alpha=0.35)
             ax.spines["top"].set_visible(False)
             ax.spines["right"].set_visible(False)
