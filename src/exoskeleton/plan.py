@@ -78,9 +78,9 @@ class PlanConfig:
     max_lookups: int = 6
     max_lookup_workers: int = 4
 
-    planner_timeout_s: int = 360
+    planner_timeout_s: int = 420
     resolver_timeout_s: int = 240
-    skeptic_timeout_s: int = 360
+    skeptic_timeout_s: int = 540
 
     codex_reasoning_effort: str = "medium"
     claude_effort: str = "medium"
@@ -383,95 +383,98 @@ def build_lookup_resolver_prompt(lookup_item: dict[str, Any], facts_excerpt: str
     )
 
 
+def _compact_skeptic_context(
+    ledger: dict[str, dict[str, dict[str, Any]]],
+    studies_audit: dict[str, Any] | None = None,
+) -> str:
+    """Compact ledger digest for Stage 3 Skeptic (avoids duplicating full 60KB YAML)."""
+    parts: list[str] = []
+    facts_brief = [
+        {"id": fid, "statement": str(f.get("statement", ""))[:260]}
+        for fid, f in sorted((ledger.get("facts") or {}).items())
+    ]
+    claims_brief = [
+        {
+            "claim_id": cid,
+            "tier": c.get("tier"),
+            "credence_band": c.get("credence_band"),
+            "headline": c.get("headline") or str(c.get("claim", ""))[:220],
+            "key_caveat": c.get("key_caveat"),
+        }
+        for cid, c in sorted((ledger.get("claims") or {}).items())
+    ]
+    open_crits = [
+        {
+            "critique_id": crid,
+            "targets": cr.get("targets"),
+            "severity": cr.get("severity"),
+            "status": cr.get("status"),
+            "summary": cr.get("summary"),
+        }
+        for crid, cr in sorted((ledger.get("critiques") or {}).items())
+        if str(cr.get("status", "open")).lower() != "resolved"
+    ]
+    parts.append("=== FACTS (COMPACT) ===\n" + json.dumps(facts_brief, indent=2))
+    parts.append("=== CLAIMS (COMPACT) ===\n" + json.dumps(claims_brief, indent=2))
+    parts.append("=== OPEN CRITIQUES ===\n" + json.dumps(open_crits, indent=2))
+    if studies_audit:
+        parts.append("=== STUDIES AUDIT ===\n" + _compact_studies_audit(studies_audit))
+    return "\n\n".join(parts)
+
+
 def build_skeptic_prompt(
     context_text: str,
     planner_plan: dict[str, Any],
     lookup_resolutions: list[dict[str, Any]],
 ) -> str:
-    """Build Stage 3 Fresh-Context Cross-Family Epistemic Skeptic prompt."""
+    """Build Stage 3 Fresh-Context Cross-Family Epistemic Skeptic prompt (compact delta format)."""
     return (
         "You are an independent, fresh-context epistemic skeptic auditing a proposed Research Action Roadmap.\n"
-        "Do NOT rubber-stamp the Planner. Your job is to pressure-test EVERY item against the audited "
-        "modeling limits and primary data, hunting specifically for FIVE planning failures:\n"
-        "1. FALSE MODELABILITY: Any proposed `in_silico_experiment` whose outcome actually hinges on an "
-        "unidentifiable or unmeasured real-world parameter -> verdict `demote_to_empirical`.\n"
-        "2. UNNECESSARY FIELDWORK: Any proposed `empirical_measurement` already answered by Stage 2 live "
-        "lookups or existing public data -> verdict `demote_to_lookup` or `drop`.\n"
+        "Do NOT rubber-stamp the Planner. Pressure-test EVERY item (`L*`, `E*`, `M*`) against the audited "
+        "modeling limits, primary facts, and Stage 2 live public-data lookup results, hunting specifically for "
+        "SIX planning failures:\n"
+        "1. FALSE MODELABILITY: Any `in_silico_experiment` whose outcome actually hinges on an unidentifiable "
+        "or unmeasured real-world parameter -> verdict `demote_to_empirical` (provide replacement empirical item).\n"
+        "2. UNNECESSARY FIELDWORK: Any `empirical_measurement` already answered (or narrowed to a 1-day data "
+        "extract) by Stage 2 live lookups -> verdict `demote_to_lookup`, `revise`, or `drop`.\n"
         "3. SCOPE OVERLOAD / FUSED ENGINES: Any `in_silico_experiment` packing >4 levers, fusing unrelated "
-        "sub-models, or overloading one run -> verdict `split` (emit clean separate sub-runs in `final_plan`).\n"
-        "4. STRAWMAN / MISSING OBSERVATION-PROCESS LAYER: Any `in_silico_experiment` omitting real current "
-        "programs as status quo or ignoring historical reporting/surveillance shocks -> verdict `revise`.\n"
-        "5. OMISSIONS OR ESCALATIONS: Any `confirmed_absent` Stage-2 lookup that must be promoted to "
-        "`empirical_measurements`, or any pivotal open critique/EVPI gate missing from the plan -> add it "
-        "in `final_plan` and document in `item_verdicts`.\n\n"
-        "IMPORTANT: Every Planner item ID (`L*`, `E*`, `M*`) MUST appear in `item_verdicts` with an explicit "
-        "verdict and concise rationale — never silently drop an item. Then emit the complete, reconciled, "
-        "publication-ready `final_plan` incorporating all Stage-2 live resolutions and your approved revisions, "
-        "splits, demotions, and additions.\n\n"
+        "sub-models, or overloading one run -> verdict `split` (provide `split_items` array).\n"
+        "4. STRAWMAN / MISSING OBSERVATION-PROCESS LAYER / OUTDATED PRIOR: Any `in_silico_experiment` missing "
+        "real current programs, Stage-2 updated numbers, or reporting/surveillance shocks -> verdict `revise`.\n"
+        "5. DIRECTION/INTERPRETATION ERRORS IN STAGE 1 OR STAGE 2: Check carefully whether Planner or Lookup "
+        "resolutions swapped any model predictions (e.g., which structure predicts high vs low prevalence/positivity) "
+        "or misapplied a verified number -> verdict `revise` with exact corrected text.\n"
+        "6. OMISSIONS OR ESCALATIONS: Any pivotal unresolved critique, EVPI gate, or `confirmed_absent` lookup "
+        "missing from the plan -> add cleanly under `additions`.\n\n"
+        "IMPORTANT — COMPACT DELTA OUTPUT (DO NOT RE-EMIT UNCHANGED ITEMS):\n"
+        "Every Planner item ID (`L*`, `E*`, `M*`) MUST appear in `item_verdicts`. For `approve`, supply ONLY "
+        "`item_id`, `verdict`, and `rationale`. Supply `revised_item` or `split_items` ONLY when modifying, "
+        "splitting, or demoting an item — deterministic code merges your deltas cleanly with Stage 1 + Stage 2.\n\n"
         "Return ONLY a JSON object inside a ```json fenced block:\n"
         "{\n"
-        '  "skeptic_reflection": "<1-2 concise paragraphs: biggest remaining risk in the proposed roadmap and what your audit fixed>",\n'
+        '  "skeptic_reflection": "<1-2 concise paragraphs: biggest remaining risks caught and what your audit fixed>",\n'
+        '  "epistemic_diagnosis_update": "<optional updated 1-2 paragraph epistemic_diagnosis incorporating Stage-2 discoveries, or empty string to keep Stage 1>",\n'
         '  "item_verdicts": [\n'
         "    {\n"
-        '      "item_id": "<L01|E01|M01|NEW>",\n'
+        '      "item_id": "<L01|E01|M01>",\n'
         '      "verdict": "approve" | "revise" | "split" | "demote_to_empirical" | "demote_to_lookup" | "drop",\n'
-        '      "rationale": "<concise evidence-backed reason citing ledger facts/critiques/lookups>"\n'
+        '      "rationale": "<concise evidence-backed reason citing facts/critiques/lookups>",\n'
+        '      "revised_item": { "<optional full or partial updated object for revise / demote_*>" },\n'
+        '      "split_items": [ { "<optional list of split sub-items when verdict == split>" } ]\n'
         "    }\n"
         "  ],\n"
-        '  "final_plan": {\n'
-        '    "epistemic_diagnosis": "<updated concise diagnosis>",\n'
-        '    "existing_data_lookups": [\n'
-        "      {\n"
-        '        "id": "L01",\n'
-        '        "title": "...",\n'
-        '        "targets": ["..."],\n'
-        '        "exact_question": "...",\n'
-        '        "status": "resolved" | "partial" | "confirmed_absent" | "offline_unverified" | "pending",\n'
-        '        "finding": "...",\n'
-        '        "sources": ["..."],\n'
-        '        "impact_on_plan": "..."\n'
-        "      }\n"
-        "    ],\n"
-        '    "in_silico_experiments": [\n'
-        "      {\n"
-        '        "id": "E01",\n'
-        '        "priority": "P0" | "P1" | "P2",\n'
-        '        "title": "...",\n'
-        '        "targets": ["..."],\n'
-        '        "why_modelable": "...",\n'
-        '        "contradiction_or_gap_resolved": "...",\n'
-        '        "design_spec": {\n'
-        '          "max_levers": 3,\n'
-        '          "levers": ["..."],\n'
-        '          "status_quo_comparator": "...",\n'
-        '          "observation_process_layer": "...",\n'
-        '          "engineering_guardrails": ["..."]\n'
-        "        },\n"
-        '        "decision_flipped": "..."\n'
-        "      }\n"
-        "    ],\n"
-        '    "empirical_measurements": [\n'
-        "      {\n"
-        '        "id": "M01",\n'
-        '        "priority": "P0" | "P1" | "P2",\n'
-        '        "title": "...",\n'
-        '        "targets": ["..."],\n'
-        '        "why_non_modelable": "...",\n'
-        '        "study_design": "...",\n'
-        '        "decision_gate": "...",\n'
-        '        "policy_lever_unlocked": "..."\n'
-        "      }\n"
-        "    ],\n"
-        '    "do_not_model": [\n'
-        '      {"idea": "...", "why_rejected": "..."}\n'
-        "    ]\n"
+        '  "additions": {\n'
+        '    "in_silico_experiments": [],\n'
+        '    "empirical_measurements": [],\n'
+        '    "existing_data_lookups": [],\n'
+        '    "do_not_model": []\n'
         "  }\n"
         "}\n\n"
         "=== STAGE 1 PLANNER PROPOSAL ===\n"
         f"{json.dumps(planner_plan, indent=2)}\n\n"
         "=== STAGE 2 LIVE PUBLIC-DATA LOOKUP RESOLUTIONS ===\n"
         f"{json.dumps(lookup_resolutions, indent=2)}\n\n"
-        "=== AUDITED LEDGER & MODELING DIAGNOSTICS ===\n"
+        "=== AUDITED LEDGER & MODELING DIAGNOSTICS (COMPACT) ===\n"
         f"{context_text}\n"
     )
 
@@ -714,6 +717,118 @@ def _default_reasoning_effort(provider: str, cfg: PlanConfig) -> str | None:
     return None
 
 
+def _apply_skeptic_deltas(
+    base_plan: dict[str, Any],
+    skeptic_out: dict[str, Any],
+) -> dict[str, Any]:
+    """Deterministically apply Stage 3 Skeptic verdicts & additions (or use explicit `final_plan`)."""
+    if isinstance(skeptic_out.get("final_plan"), dict):
+        return json.loads(json.dumps(skeptic_out["final_plan"]))
+
+    merged = json.loads(json.dumps(base_plan))
+    if isinstance(skeptic_out.get("epistemic_diagnosis_update"), str) and skeptic_out["epistemic_diagnosis_update"].strip():
+        merged["epistemic_diagnosis"] = skeptic_out["epistemic_diagnosis_update"].strip()
+
+    verdicts_by_id: dict[str, dict[str, Any]] = {}
+    for v in skeptic_out.get("item_verdicts") or []:
+        if isinstance(v, dict) and v.get("item_id"):
+            verdicts_by_id[str(v["item_id"]).strip()] = v
+
+    buckets = ("existing_data_lookups", "in_silico_experiments", "empirical_measurements")
+    new_buckets: dict[str, list[dict[str, Any]]] = {b: [] for b in buckets}
+
+    for b in buckets:
+        for item in merged.get(b) or []:
+            if not isinstance(item, dict):
+                continue
+            iid = str(item.get("id", "")).strip()
+            v = verdicts_by_id.get(iid)
+            if not v:
+                new_buckets[b].append(item)
+                continue
+            vd = str(v.get("verdict", "approve")).strip().lower()
+            if vd == "approve":
+                new_buckets[b].append(item)
+            elif vd == "drop":
+                continue
+            elif vd == "revise":
+                rev = v.get("revised_item")
+                if isinstance(rev, dict) and rev:
+                    updated = dict(item)
+                    updated.update(rev)
+                    updated.setdefault("id", iid)
+                    new_buckets[b].append(updated)
+                else:
+                    new_buckets[b].append(item)
+            elif vd == "split":
+                splits = [s for s in (v.get("split_items") or []) if isinstance(s, dict)]
+                if splits:
+                    new_buckets[b].extend(splits)
+                else:
+                    new_buckets[b].append(item)
+            elif vd == "demote_to_empirical":
+                rev = v.get("revised_item")
+                if isinstance(rev, dict) and rev:
+                    cand = dict(rev)
+                    cand.setdefault("id", iid.replace("E", "M", 1) if iid.startswith("E") else f"M_{iid}")
+                    cand.setdefault("priority", item.get("priority", "P1"))
+                    cand.setdefault("title", item.get("title", ""))
+                    cand.setdefault("targets", item.get("targets", []))
+                    cand.setdefault("why_non_modelable", v.get("rationale", ""))
+                    cand.setdefault("decision_gate", item.get("decision_flipped", ""))
+                    new_buckets["empirical_measurements"].append(cand)
+                else:
+                    new_buckets["empirical_measurements"].append(
+                        {
+                            "id": iid.replace("E", "M", 1) if iid.startswith("E") else f"M_{iid}",
+                            "priority": item.get("priority", "P1"),
+                            "title": item.get("title", ""),
+                            "targets": item.get("targets", []),
+                            "why_non_modelable": v.get("rationale", "Demoted by Skeptic as non-modelable."),
+                            "study_design": "Requires empirical field design.",
+                            "decision_gate": item.get("decision_flipped", "Define numeric gate."),
+                            "policy_lever_unlocked": item.get("contradiction_or_gap_resolved", ""),
+                        }
+                    )
+            elif vd == "demote_to_lookup":
+                rev = v.get("revised_item")
+                if isinstance(rev, dict) and rev:
+                    cand = dict(rev)
+                    cand.setdefault("id", iid.replace("M", "L", 1) if iid.startswith("M") else f"L_{iid}")
+                    cand.setdefault("status", "pending")
+                    cand.setdefault("exact_question", item.get("title", ""))
+                    new_buckets["existing_data_lookups"].append(cand)
+                else:
+                    new_buckets["existing_data_lookups"].append(
+                        {
+                            "id": iid.replace("M", "L", 1) if iid.startswith("M") else f"L_{iid}",
+                            "title": item.get("title", ""),
+                            "targets": item.get("targets", []),
+                            "exact_question": item.get("title", ""),
+                            "status": "pending",
+                            "finding": v.get("rationale", ""),
+                            "sources": [],
+                            "impact_on_plan": item.get("policy_lever_unlocked", ""),
+                        }
+                    )
+            else:
+                new_buckets[b].append(item)
+
+    additions = skeptic_out.get("additions") or {}
+    if isinstance(additions, dict):
+        for b in buckets:
+            for extra in additions.get(b) or []:
+                if isinstance(extra, dict):
+                    new_buckets[b].append(extra)
+        if isinstance(additions.get("do_not_model"), list):
+            merged.setdefault("do_not_model", [])
+            merged["do_not_model"].extend(additions["do_not_model"])
+
+    for b in buckets:
+        merged[b] = new_buckets[b]
+    return merged
+
+
 def _merge_resolutions_into_plan(
     planner_plan: dict[str, Any],
     lookup_resolutions: list[dict[str, Any]],
@@ -905,7 +1020,8 @@ def run_epistemic_plan(
             timeout_s=cfg.skeptic_timeout_s,
             reasoning_effort=_default_reasoning_effort(cfg.skeptic_provider, cfg),
         )
-        raw3 = invoke(build_skeptic_prompt(context_text, planner_plan, lookup_resolutions), call3)
+        skeptic_ctx = _compact_skeptic_context(ledger, studies_audit=studies_audit)
+        raw3 = invoke(build_skeptic_prompt(skeptic_ctx, planner_plan, lookup_resolutions), call3)
         parsed3, err3 = extract_json_object(raw3)
         timings["stage3_skeptic"] = round(time.monotonic() - t0, 2)
         if err3 or parsed3 is None:
@@ -920,10 +1036,8 @@ def run_epistemic_plan(
             _save_checkpoint(s3_ckpt, skeptic_out)
 
     # ---- Reconcile, deterministically check verdicts, validate, and write ----
-    final_plan = skeptic_out.get("final_plan")
-    if not isinstance(final_plan, dict):
-        errors.append("stage3_skeptic missing `final_plan` object; falling back to Stage 1 + Stage 2 merged plan")
-        final_plan = _merge_resolutions_into_plan(planner_plan, lookup_resolutions)
+    base_merged = _merge_resolutions_into_plan(planner_plan, lookup_resolutions)
+    final_plan = _apply_skeptic_deltas(base_merged, skeptic_out)
 
     final_plan = dict(final_plan)
     final_plan["generated_at"] = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")

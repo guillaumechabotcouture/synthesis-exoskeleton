@@ -353,3 +353,56 @@ def test_cli_plan_wires_cross_family_defaults(tmp_path: Path, monkeypatch: pytes
     assert cfg.planner_provider == "codex" and cfg.planner_model is None
     assert cfg.skeptic_provider == "claude" and cfg.skeptic_model == "claude-sonnet-4-6"
     assert cfg.resolve_lookups is False
+
+
+def test_skeptic_compact_delta_merge_splits_and_demotes() -> None:
+    """Compact Stage-3 delta output merges approve/revise/split/demote_to_empirical/additions deterministically."""
+    from exoskeleton.plan import _apply_skeptic_deltas
+
+    base = {
+        "epistemic_diagnosis": "Initial diagnosis.",
+        "existing_data_lookups": [{"id": "L01", "exact_question": "Q1", "status": "resolved"}],
+        "in_silico_experiments": [
+            {"id": "E01", "priority": "P0", "title": "Overloaded run", "why_modelable": "W", "decision_flipped": "D"},
+            {"id": "E02", "priority": "P1", "title": "Actually unidentifiable", "why_modelable": "W2", "decision_flipped": "D2"},
+        ],
+        "empirical_measurements": [],
+        "do_not_model": [],
+    }
+    skeptic = {
+        "epistemic_diagnosis_update": "Updated diagnosis.",
+        "item_verdicts": [
+            {"item_id": "L01", "verdict": "approve", "rationale": "Solid."},
+            {
+                "item_id": "E01",
+                "verdict": "split",
+                "rationale": "Fused two engines.",
+                "split_items": [
+                    {"id": "E01a", "priority": "P0", "title": "Engine A", "why_modelable": "WA", "decision_flipped": "DA"},
+                    {"id": "E01b", "priority": "P1", "title": "Engine B", "why_modelable": "WB", "decision_flipped": "DB"},
+                ],
+            },
+            {
+                "item_id": "E02",
+                "verdict": "demote_to_empirical",
+                "rationale": "Requires field measurement.",
+                "revised_item": {
+                    "id": "M01",
+                    "priority": "P1",
+                    "title": "Field audit",
+                    "why_non_modelable": "Zero local data.",
+                    "study_design": "500 participants.",
+                    "decision_gate": ">=80% accuracy.",
+                    "policy_lever_unlocked": "Scale-up.",
+                },
+            },
+        ],
+        "additions": {"do_not_model": [{"idea": "Strawman X", "why_rejected": "Not proposed."}]},
+    }
+    out = _apply_skeptic_deltas(base, skeptic)
+    assert out["epistemic_diagnosis"] == "Updated diagnosis."
+    assert [x["id"] for x in out["in_silico_experiments"]] == ["E01a", "E01b"]
+    assert [x["id"] for x in out["empirical_measurements"]] == ["M01"]
+    assert len(out["do_not_model"]) == 1
+    assert validate_next_steps(out) == []
+
