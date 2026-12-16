@@ -10,7 +10,7 @@ Frontier LLMs are improving rapidly; heavy scaffolding built to patch older-mode
 
 1. **Simple Versioned State (`ledger.py`):** Lightweight YAML files (`facts.yaml`, `studies.yaml`, `claims.yaml`, `critiques.yaml`, `notes.yaml`) with minimal required fields and optional metadata.
 2. **Deterministic Audit & Incremental RAG (`audit.py`, `rag.py`):** Programmatically extracts metrics, CSV/CrI checks, holdout seal status, and open specialist findings directly from raw study folders, alongside a ligature-normalized, SHA-256 incremental SQLite FTS5 + optional dense RRF RAG index over local full-text corpora.
-3. **Free-Form Synthesis + Fresh-Context Multi-Model Critique (`review.py`):** Let frontier models synthesize freely, then run **1–N distinct frontier models in clean, independent contexts** (`claude`, `codex`, `gemini`, or APIs) to catch logical errors, omissions, and external counter-evidence — ratchet-appending findings into `critiques.yaml`.
+3. **Free-Form Synthesis + Investigative Multi-Model Loop (`review.py`, `iterate.py`):** Let frontier models synthesize freely, run **Hybrid C+D iterative verification** (Cross-Provider Triage → Parallel Read-Only Micro-Investigators + Wild-Card Code Hunter → Structured Claim-Level YAML Patching with Receipt Accounting → Fresh Read-Only Anti-Failure-Funnel Gatekeeper), and pair with opt-in web literature scouts (`review.py`).
 4. **Simple Exit Check + Release Diff (`diff.py`):** Verify referential integrity, ensure unresolved pivotal critiques aren't silently hidden under `high_confidence`, and emit a concise Markdown diff vs. the previous snapshot.
 
 ## Quickstart
@@ -26,7 +26,13 @@ exoskeleton audit /path/to/project/studies.yaml -o /path/to/derived/studies_audi
 exoskeleton rag-index /path/to/rag_index /path/to/local_papers
 exoskeleton rag-query /path/to/rag_index "intervention cost effectiveness" -k 5
 
-# 3. Run independent fresh-context multi-LLM critics (closed-context logic/math + opt-in web literature scout)
+# 3a. Run Hybrid C+D iterative investigative loop (dry-run by default; add --apply to commit validated patches)
+exoskeleton iterate /path/to/ledger /path/to/studies_root /path/to/derived/iter_v2 \
+  --studies-audit /path/to/derived/studies_audit.json \
+  --prior-baseline /path/to/releases/v1/WORKING_GROUP_BRIEF_v1_READER.md \
+  --draft /path/to/draft.md
+
+# 3b. Run independent fresh-context multi-LLM critics (closed-context logic/math + opt-in web literature scout)
 exoskeleton review /path/to/draft.md \
   --context /path/to/derived/studies_audit.json /path/to/ledger/claims.yaml /path/to/ledger/facts.yaml \
   --critics codex:logic_auditor claude:quantitative_auditor:sonnet \
@@ -70,6 +76,7 @@ synthesis-exoskeleton/
 │   ├── audit.py                # Deterministic study-output & CSV integrity auditor
 │   ├── rag.py                  # Incremental ligature-normalized SQLite FTS5 + dense RRF RAG
 │   ├── review.py               # Fresh-context multi-LLM critic panel + ratchet merge
+│   ├── iterate.py              # Hybrid C+D investigative loop (triage -> read-only investigators -> patch -> gatekeeper)
 │   ├── charts.py               # Reusable 300-DPI data-driven synthesis charts
 │   ├── publish.py              # Master Reader Brief, 4-Axis Evidence Packets, DOCX & ZIP
 │   ├── diff.py                 # Human-readable diff between release snapshots

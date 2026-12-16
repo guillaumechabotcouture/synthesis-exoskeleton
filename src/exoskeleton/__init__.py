@@ -8,6 +8,16 @@ from exoskeleton.charts import (
     plot_study_scorecard,
 )
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
+from exoskeleton.iterate import (
+    IterateConfig,
+    IterateResult,
+    StageCall,
+    apply_patch_plan_to_ledger,
+    collect_evidence_receipts,
+    find_dropped_receipts,
+    resolve_final_patch_plan,
+    run_hybrid_iteration,
+)
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
 from exoskeleton.publish import build_release_zip, compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, chunk_text, make_openai_embed_fn, normalize_ligatures
@@ -29,17 +39,23 @@ __all__ = [
     "CriticResult",
     "CriticSpec",
     "HybridRAG",
+    "IterateConfig",
+    "IterateResult",
+    "StageCall",
+    "apply_patch_plan_to_ledger",
     "audit_studies_registry",
     "audit_study_dir",
     "build_critic_prompt",
     "build_release_zip",
     "chunk_text",
+    "collect_evidence_receipts",
     "compile_docx",
     "diff_snapshots",
     "export_snapshot",
     "extract_findings",
     "extract_overall_reflection",
     "extract_review_payload",
+    "find_dropped_receipts",
     "format_diff_markdown",
     "format_review_digest",
     "generate_standard_charts",
@@ -53,6 +69,8 @@ __all__ = [
     "plot_observed_vs_predicted",
     "plot_study_scorecard",
     "publish_release",
+    "resolve_final_patch_plan",
     "run_blind_review_panel",
+    "run_hybrid_iteration",
     "validate_ledger",
 ]

@@ -10,6 +10,7 @@ from pathlib import Path
 from exoskeleton.audit import audit_studies_registry
 from exoskeleton.charts import generate_standard_charts
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
+from exoskeleton.iterate import IterateConfig, run_hybrid_iteration
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
 from exoskeleton.publish import compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, make_openai_embed_fn
@@ -116,6 +117,26 @@ def main(argv: list[str] | None = None) -> int:
     p_doc = sub.add_parser("docx", help="Compile any free-form Markdown brief (+ figures) into a styled Word .docx.")
     p_doc.add_argument("md_path", help="Path to Markdown file.")
     p_doc.add_argument("-o", "--output", help="Output .docx path (defaults to <md_path>.docx).")
+
+    p_it = sub.add_parser(
+        "iterate",
+        help="Run the Hybrid C+D investigative loop (Triage -> Parallel Read-Only Investigators + Wild-Card -> Structured Patch -> Fresh Gatekeeper).",
+    )
+    p_it.add_argument("ledger_dir", help="Path to local YAML ledger directory.")
+    p_it.add_argument("studies_root", help="Root directory containing raw study directories (mounted read-only to investigators).")
+    p_it.add_argument("out_dir", help="Output directory for checkpoints, final_patch_plan.json, and ITERATION_REPORT.md.")
+    p_it.add_argument("--draft", help="Optional current Markdown draft to triage alongside the ledger.")
+    p_it.add_argument("--prior-baseline", help="Optional prior release Markdown/YAML baseline for regression guarding.")
+    p_it.add_argument("--studies-audit", help="Optional studies_audit.json path.")
+    p_it.add_argument("--triage-provider", default="codex", help="Provider for Stage 1a closed-context triage (default: codex).")
+    p_it.add_argument("--investigator-provider", default="codex", help="Provider for Stage 1b read-only investigators (default: codex).")
+    p_it.add_argument("--patcher-provider", default="claude", help="Provider for Stage 1c structured ledger patcher (default: claude).")
+    p_it.add_argument("--gatekeeper-provider", default="codex", help="Provider for Stage 2 fresh read-only gatekeeper (default: codex).")
+    p_it.add_argument("--max-tickets", type=int, default=4, help="Maximum parallel targeted investigation tickets (default: 4).")
+    p_it.add_argument("--no-wildcard", action="store_true", help="Disable the unconstrained wild-card code/data bug hunter.")
+    p_it.add_argument("--max-rounds", type=int, default=1, help="Maximum triage->investigate->patch->gatekeep rounds (default: 1).")
+    p_it.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoints in out_dir/checkpoints/.")
+    p_it.add_argument("--apply", action="store_true", help="Atomically apply validated, gatekept patches to ledger_dir (default: dry-run).")
 
     args = parser.parse_args(argv)
 
@@ -242,6 +263,51 @@ def main(argv: list[str] | None = None) -> int:
         out_p = compile_docx(src, dst)
         print(f"[exoskeleton docx] Wrote styled Word document to {out_p}")
         return 0
+
+    if args.command == "iterate":
+        cfg = IterateConfig(
+            triage_provider=args.triage_provider,
+            investigator_provider=args.investigator_provider,
+            wildcard_provider=args.investigator_provider,
+            patcher_provider=args.patcher_provider,
+            gatekeeper_provider=args.gatekeeper_provider,
+            max_tickets=args.max_tickets,
+            include_wildcard=not args.no_wildcard,
+            max_rounds=args.max_rounds,
+            resume=not args.no_resume,
+            apply=bool(args.apply),
+        )
+        res = run_hybrid_iteration(
+            args.ledger_dir,
+            args.studies_root,
+            args.out_dir,
+            config=cfg,
+            draft_path=args.draft,
+            prior_baseline_path=args.prior_baseline,
+            studies_audit_path=args.studies_audit,
+        )
+        print(
+            json.dumps(
+                {
+                    "ok": res.ok,
+                    "overall_verdict": res.overall_verdict,
+                    "rounds_completed": res.rounds_completed,
+                    "receipt_count": res.receipt_count,
+                    "dropped_receipt_ids": res.dropped_receipt_ids,
+                    "approved_patches": res.approved_patches,
+                    "revised_patches": res.revised_patches,
+                    "rejected_patches": res.rejected_patches,
+                    "restored_patches": res.restored_patches,
+                    "applied": res.applied,
+                    "validation_errors": res.validation_errors,
+                    "errors": res.errors,
+                    "report_path": str(res.report_path),
+                    "plan_path": str(res.plan_path),
+                },
+                indent=2,
+            )
+        )
+        return 0 if res.ok else 1
 
     return 2
 
