@@ -358,7 +358,7 @@ def _invoke_provider(prompt: str, critic: CriticSpec) -> str:
             raise RuntimeError("ANTHROPIC_API_KEY not set")
         client = Anthropic(api_key=key, timeout=float(critic.timeout_s))
         resp = client.messages.create(
-            model=critic.model or "claude-sonnet-4-5",
+            model=critic.model or "claude-sonnet-4-6",
             max_tokens=8192,
             messages=[{"role": "user", "content": prompt}],
         )

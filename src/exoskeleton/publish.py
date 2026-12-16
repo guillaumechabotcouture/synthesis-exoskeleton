@@ -454,6 +454,31 @@ def _render_master_brief(
         lines += ["## Executive Bottom Line", "", str(narrative["executive_summary"]).strip(), ""]
         _emit_anchor("after_executive_summary")
 
+    # Optional "What Changed Since Previous Version — And Why" callout
+    changes_prev = narrative.get("changes_since_previous")
+    if changes_prev:
+        chg_title = narrative.get(
+            "changes_since_previous_title",
+            "What Changed Since the Previous Version — And Why",
+        )
+        lines += [f"## {chg_title}", ""]
+        if isinstance(changes_prev, str):
+            lines += [changes_prev.strip(), ""]
+        else:
+            chg_tbl = _render_evidence_table(changes_prev)
+            if chg_tbl:
+                lines += chg_tbl + [""]
+        if narrative.get("unchanged_from_previous"):
+            lines += ["### Preserved Unchanged From Previous Version (Verified Guardrails & Context)", ""]
+            unch = narrative["unchanged_from_previous"]
+            if isinstance(unch, str):
+                lines += [unch.strip(), ""]
+            elif isinstance(unch, list):
+                for item in unch:
+                    lines.append(f"- {item}")
+                lines.append("")
+        _emit_anchor("after_changes_since_previous")
+
     # Optional Action Playbook (e.g. Fund Now / Stage / Do Not Act / Measure Next)
     playbook = narrative.get("decision_playbook")
     if playbook:

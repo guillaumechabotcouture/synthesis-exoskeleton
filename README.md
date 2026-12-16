@@ -29,7 +29,7 @@ exoskeleton rag-query /path/to/rag_index "intervention cost effectiveness" -k 5
 # 3. Run independent fresh-context multi-LLM critics (closed-context logic/math + opt-in web literature scout)
 exoskeleton review /path/to/draft.md \
   --context /path/to/derived/studies_audit.json /path/to/ledger/claims.yaml /path/to/ledger/facts.yaml \
-  --critics codex:logic_auditor claude:quantitative_auditor:claude-sonnet-4-5 \
+  --critics codex:logic_auditor claude:quantitative_auditor:sonnet \
   --web-critics codex:literature_scout \
   --critiques-yaml /path/to/ledger/critiques.yaml \
   --notes-yaml /path/to/ledger/notes.yaml \

@@ -515,6 +515,10 @@ def test_publish_reader_brief_pseudo_bayesian_clean_zip_and_docx_dollars(tmp_pat
             {
                 "title": "Synthetic Portfolio Working Group Brief",
                 "executive_summary": "Spend $133M/yr while saving $68.1M; check ZZZZ acronym detection (ZZZZ).",
+                "changes_since_previous": [
+                    {"Topic": "Anchor A", "Previous": "Unmeasured", "Now": "10.0", "Why": "Survey A landed"},
+                ],
+                "unchanged_from_previous": ["Baseline guardrail preserved."],
                 "decision_playbook": [
                     {"Action": "Fund Now", "Option": "Intervention X", "Why": "Verified in Survey A"},
                 ],
