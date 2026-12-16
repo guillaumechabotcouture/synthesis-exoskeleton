@@ -310,7 +310,7 @@ def plot_interval_comparison(
             ax.set_yticklabels(labels, fontsize=9.5)
             ax.invert_yaxis()
             ax.set_xlabel(xlabel, fontsize=10)
-            ax.set_title(title, fontsize=12, fontweight="bold", pad=16)
+            ax.set_title(title, fontsize=12, fontweight="bold", pad=28)
             ax.grid(axis="x", linestyle="--", alpha=0.35)
             ax.spines["top"].set_visible(False)
             ax.spines["right"].set_visible(False)
