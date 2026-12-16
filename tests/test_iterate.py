@@ -468,3 +468,41 @@ def test_cli_iterate_help_exits_zero() -> None:
     with pytest.raises(SystemExit) as exc:
         cli_main(["iterate", "--help"])
     assert exc.value.code == 0
+
+
+def test_cli_iterate_clears_claude_patcher_model_for_non_claude_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ledger_dir, studies_root = _write_synthetic_project(tmp_path)
+    seen_cfg: dict[str, Any] = {}
+
+    def fake_run(ldir: Any, sroot: Any, odir: Any, *, config: IterateConfig, **kwargs: Any) -> Any:
+        seen_cfg["patcher_provider"] = config.patcher_provider
+        seen_cfg["patcher_model"] = config.patcher_model
+        from exoskeleton.iterate import IterateResult
+
+        return IterateResult(
+            ok=True,
+            rounds_completed=1,
+            out_dir=Path(odir),
+            report_path=Path(odir) / "ITERATION_REPORT.md",
+            plan_path=Path(odir) / "final_patch_plan.json",
+            overall_verdict="pass",
+            receipt_count=0,
+        )
+
+    import exoskeleton.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "run_hybrid_iteration", fake_run)
+    rc = cli_main(
+        [
+            "iterate",
+            str(ledger_dir),
+            str(studies_root),
+            str(tmp_path / "out"),
+            "--patcher-provider",
+            "codex",
+        ]
+    )
+    assert rc == 0
+    assert seen_cfg == {"patcher_provider": "codex", "patcher_model": None}

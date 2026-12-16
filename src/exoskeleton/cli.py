@@ -270,6 +270,7 @@ def main(argv: list[str] | None = None) -> int:
             investigator_provider=args.investigator_provider,
             wildcard_provider=args.investigator_provider,
             patcher_provider=args.patcher_provider,
+            patcher_model="claude-sonnet-4-6" if args.patcher_provider == "claude" else None,
             gatekeeper_provider=args.gatekeeper_provider,
             max_tickets=args.max_tickets,
             include_wildcard=not args.no_wildcard,
