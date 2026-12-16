@@ -671,3 +671,45 @@ def test_charts_manifest_and_inline_figure_anchoring(tmp_path: Path) -> None:
     assert brief.index("fig1_scorecard.png") < brief.index("## Key Findings by Decision Theme")
     assert brief.index("### Core Portfolio") < brief.index("fig2_checks.png")
 
+
+def test_custom_llm_authored_figure_runner_without_matplotlib(tmp_path: Path) -> None:
+    from exoskeleton.charts import generate_standard_charts
+
+    # Minimal 1x1 PNG emitted by a bespoke custom figure script (verifies runner works without template lock-in)
+    script = tmp_path / "make_custom.py"
+    script.write_text(
+        "import argparse, base64\n"
+        "from pathlib import Path\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--out', required=True)\n"
+        "p.add_argument('--ledger')\n"
+        "p.add_argument('--audit')\n"
+        "args = p.parse_args()\n"
+        "png = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')\n"
+        "Path(args.out).write_bytes(png)\n",
+        encoding="utf-8",
+    )
+    specs_path = tmp_path / "specs.yaml"
+    specs_path.write_text(
+        yaml.safe_dump(
+            {
+                "custom_figures": [
+                    {
+                        "filename": "fig_custom_bespoke.png",
+                        "script": "make_custom.py",
+                        "caption": "Custom LLM-authored visual synthesis.",
+                        "anchor": "after_executive_summary",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    figs_dir = tmp_path / "figs"
+    gen = generate_standard_charts(figs_dir, chart_specs_path=specs_path)
+    assert len(gen) == 1
+    assert gen[0]["filename"] == "fig_custom_bespoke.png"
+    assert (figs_dir / "fig_custom_bespoke.png").is_file()
+    manifest = json.loads((figs_dir / "figures_manifest.json").read_text(encoding="utf-8"))
+    assert manifest[0]["anchor"] == "after_executive_summary"
+

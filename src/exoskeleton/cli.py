@@ -95,10 +95,11 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--notes-yaml", help="Optional local notes.yaml to ratchet-append gaps & questions into.")
     p_rev.add_argument("--digest-out", help="Optional path to write Markdown review digest.")
 
-    p_ch = sub.add_parser("charts", help="Render 300-DPI synthesis figures from audited JSON/YAML.")
+    p_ch = sub.add_parser("charts", help="Render 300-DPI standard + bespoke LLM-authored figures.")
     p_ch.add_argument("out_dir", help="Directory where PNG figures will be written.")
     p_ch.add_argument("--studies-audit", help="Optional studies_audit.json path.")
     p_ch.add_argument("--chart-specs", help="Optional chart_specs.yaml path.")
+    p_ch.add_argument("--ledger", help="Optional local ledger directory passed to custom figure scripts.")
 
     p_pub = sub.add_parser("publish", help="Render Evidence Packets, Master Reader Brief, and optional DOCX/ZIP.")
     p_pub.add_argument("ledger_dir", help="Path to local ledger directory.")
@@ -205,7 +206,11 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
         figs = generate_standard_charts(
-            args.out_dir, studies_audit=aud, chart_specs_path=args.chart_specs
+            args.out_dir,
+            studies_audit=aud,
+            chart_specs_path=args.chart_specs,
+            ledger_dir=args.ledger,
+            studies_audit_path=args.studies_audit,
         )
         print(json.dumps(figs, indent=2))
         return 0

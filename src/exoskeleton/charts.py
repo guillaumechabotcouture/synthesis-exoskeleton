@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -348,8 +350,10 @@ def generate_standard_charts(
     *,
     studies_audit: dict[str, dict[str, Any]] | None = None,
     chart_specs_path: Path | str | None = None,
+    ledger_dir: Path | str | None = None,
+    studies_audit_path: Path | str | None = None,
 ) -> list[dict[str, str]]:
-    """Generate configured figures into `out_dir` and write `figures_manifest.json`."""
+    """Generate configured standard + bespoke LLM-authored figures and write `figures_manifest.json`."""
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
     generated: list[dict[str, str]] = []
@@ -365,10 +369,12 @@ def generate_standard_charts(
         generated.append(entry)
 
     specs: dict[str, Any] = {}
+    specs_base = Path.cwd()
     if chart_specs_path is not None:
         cp = Path(chart_specs_path)
         if not cp.is_file():
             raise FileNotFoundError(f"Chart specs file does not exist: {cp}")
+        specs_base = cp.parent.resolve()
         specs = yaml.safe_load(cp.read_text(encoding="utf-8")) or {}
 
     if studies_audit:
@@ -410,6 +416,29 @@ def generate_standard_charts(
             null_line=rc.get("null_line", 1.0),
         )
         _register(fname, rc.get("caption", rc.get("title", fname)), rc.get("anchor"))
+
+    # Execute bespoke LLM-authored figure scripts cleanly (grounded via --ledger & --audit)
+    for cf in specs.get("custom_figures", []):
+        fname = _safe_filename(str(cf["filename"]))
+        script_raw = Path(str(cf["script"]))
+        script_path = script_raw if script_raw.is_absolute() else (specs_base / script_raw).resolve()
+        if not script_path.is_file():
+            raise FileNotFoundError(f"Custom chart script does not exist: {script_path}")
+        out_img = dest / fname
+        cmd = [sys.executable, str(script_path), "--out", str(out_img)]
+        if ledger_dir is not None:
+            cmd += ["--ledger", str(Path(ledger_dir).resolve())]
+        if studies_audit_path is not None:
+            cmd += ["--audit", str(Path(studies_audit_path).resolve())]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"Custom chart script '{script_path.name}' failed (rc={proc.returncode}): "
+                f"{(proc.stderr or proc.stdout).strip()[-400:]}"
+            )
+        if not out_img.is_file() or out_img.stat().st_size == 0:
+            raise RuntimeError(f"Custom chart script '{script_path.name}' did not produce {out_img}")
+        _register(fname, str(cf.get("caption") or cf.get("title") or fname), cf.get("anchor"))
 
     (dest / "figures_manifest.json").write_text(json.dumps(generated, indent=2), encoding="utf-8")
     return generated
