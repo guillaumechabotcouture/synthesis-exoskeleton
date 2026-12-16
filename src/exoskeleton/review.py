@@ -36,7 +36,11 @@ ROLE_PROMPTS: dict[str, str] = {
     ),
     "quantitative_auditor": (
         "Act as a quantitative & modeling auditor. Check unit and denominator "
-        "consistency, intervals, horizons, arithmetic identities, and cross-study divergences."
+        "consistency, intervals, horizons, arithmetic identities, and cross-study divergences. "
+        "Whenever two studies modeling the same intervention diverge by >3x on ICER, cost, or "
+        "health impact, explicitly check whether treated-pool vs. billed-flow mismatch, "
+        "post-freeze bolted-on approximations, or incompatible eligibility/costing definitions "
+        "explain the gap."
     ),
     "contrarian": (
         "Act as a structural & mechanistic contrarian. Look for omitted mechanisms, "
@@ -52,8 +56,11 @@ ROLE_PROMPTS: dict[str, str] = {
         "(b) CONFIDENCE LAUNDERING where observation-level certainty (e.g. a survey count) is "
         "silently inherited by an untested causal mechanism or policy recommendation; "
         "(c) non-sequiturs, scale mismatches (e.g. ratio vs excess-over-null), or scope jumps; "
-        "(d) cited facts/studies that do not actually back the step; and "
-        "(e) downstream ripple effects if a fragile link breaks. Always populate `link_ref` "
+        "(d) CROSS-STUDY DENOMINATOR / POOL MISMATCHES: whenever two studies evaluating the same "
+        "intervention diverge by >3x on ICER or impact, flag whether treated-population vs. "
+        "billed-cost denominators or target-eligibility rules differ; "
+        "(e) cited facts/studies that do not actually back the step; and "
+        "(f) downstream ripple effects if a fragile link breaks. Always populate `link_ref` "
         "(e.g., `C03:step-3` or `F18->C13`) for every finding."
     ),
     "literature_scout": (
