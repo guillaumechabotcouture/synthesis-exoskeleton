@@ -1,86 +1,127 @@
 # Synthesis Exoskeleton
 
-A minimal, domain-agnostic Python toolkit for **living scientific evidence synthesis and fresh-context multi-LLM review** — built to pair cleanly above [`modeling-agentic`](https://github.com/guillaumechabotcouture/modeling-agentic) or any multi-study computational/empirical workflow.
+A minimal, domain-agnostic Python toolkit (`v1.0.0`) for **living scientific evidence synthesis, read-only multi-LLM forensic verification, and executive readout publishing** — built to pair cleanly above [`modeling-agentic`](https://github.com/guillaumechabotcouture/modeling-agentic) or any multi-study computational/empirical workflow.
 
-> **No-data repository:** This repository contains **code, docs, and synthetic tests only**. Project data, ledgers, papers, RAG indices, and generated reports live strictly outside this repo (and are blocked by `.gitignore`).
+> **No-data repository:** This repository stores **reusable code, generic documentation, and purely synthetic tests only**. Project data, ledgers, raw studies, papers, RAG indices, and generated reports live strictly outside this repo (and are blocked by `.gitignore`).
 
-## Design Philosophy: Simplest Is Best
+---
 
-Frontier LLMs are improving rapidly; heavy scaffolding built to patch older-model bugs ages poorly. This repo keeps **only the 4 timeless invariants** that remain valuable no matter how capable models get:
+## Why Synthesis Exoskeleton?
 
-1. **Simple Versioned State (`ledger.py`):** Lightweight YAML files (`facts.yaml`, `studies.yaml`, `claims.yaml`, `critiques.yaml`, `notes.yaml`) with minimal required fields and optional metadata.
-2. **Deterministic Audit & Incremental RAG (`audit.py`, `rag.py`):** Programmatically extracts metrics, CSV/CrI checks, holdout seal status, and open specialist findings directly from raw study folders, alongside a ligature-normalized, SHA-256 incremental SQLite FTS5 + optional dense RRF RAG index over local full-text corpora.
-3. **Free-Form Synthesis + Investigative Multi-Model Loop (`review.py`, `iterate.py`):** Let frontier models synthesize freely, run **Hybrid C+D iterative verification** (Cross-Provider Triage → Parallel Read-Only Micro-Investigators + Wild-Card Code Hunter → Structured Claim-Level YAML Patching with Receipt Accounting → Fresh Read-Only Anti-Failure-Funnel Gatekeeper), and pair with opt-in web literature scouts (`review.py`).
-4. **Simple Exit Check + Release Diff (`diff.py`):** Verify referential integrity, ensure unresolved pivotal critiques aren't silently hidden under `high_confidence`, and emit a concise Markdown diff vs. the previous snapshot.
+Frontier LLMs are strong scientific reasoners, yet chaining AI summaries across a multi-study portfolio routinely triggers three failure modes: **failure funnels** (numbers/denominators drifting across hops), **confidence laundering** (uncertain model extrapolations inheriting primary-data certainty), and **compression drops** (prose rewriters silently dropping verified code-level catches).
+
+`synthesis-exoskeleton` applies a **"Simplest Is Best"** design: let frontier models reason, investigate, chart, and write freely while enforcing **four timeless deterministic invariants**:
+
+1. **Versioned YAML Ledger (`ledger.py`):** Minimal required fields (`facts.yaml`, `studies.yaml`, `claims.yaml`, `critiques.yaml`, `notes.yaml`) with referential integrity, finite CI ordering, and a hard block preventing `high_confidence` claims from resting on unresolved `pivotal` critiques.
+2. **Deterministic Audit & Incremental RAG (`audit.py`, `rag.py`):** Programmatically audits raw study outputs (`scenarios.csv` NaN/Inf/CrI checks, holdout seals, governance metrics — preserving `None` for unknowns) alongside a ligature-normalized SQLite FTS5 + optional SHA-256 cached dense RRF RAG index over local full-text corpora.
+3. **Empirically Validated Multi-LLM Verification (`iterate.py`, `review.py`):**
+   - **`exoskeleton iterate` (Hybrid C+D):** Cross-provider closed-context Triage → Parallel Read-Only Micro-Investigators + Wild-Card Code Bug Hunter → Structured Claim-Level YAML Patching with deterministic receipt-drop checks → Fresh Read-Only Anti-Failure-Funnel Gatekeeper.
+   - **`exoskeleton review`:** Independent fresh-context critics (`logic_auditor`, `quantitative_auditor`, `evidence_skeptic`, `contrarian`, and opt-in web `literature_scout`) that ratchet findings into `critiques.yaml` and open questions into `notes.yaml`.
+4. **Publishing & Snapshot Diffs (`charts.py`, `publish.py`, `diff.py`):** Renders 300-DPI standard + bespoke LLM-authored figures, packages free-form Markdown briefs (`--brief-md`) + standalone 4-Axis Evidence Packets + styled Word `.docx` + verified `.zip` bundles, and emits concise snapshot diffs.
+
+```mermaid
+flowchart LR
+    Raw["Raw Studies"] --> Audit["audit"]
+    Lit["Local Papers"] --> RAG["rag-index / query"]
+    Ledger["Local YAML Ledger"] --> Iterate["iterate (Hybrid C+D)"]
+    Audit --> Iterate
+    Raw -. "read-only" .-> Iterate
+    Iterate -->|"validated --apply"| Ledger
+    Ledger --> Review["review (logic & web)"]
+    Review -->|"ratchet merge"| Ledger
+    Ledger --> Publish["charts + publish (DOCX / ZIP)"]
+    RAG --> Publish
+    Ledger --> Diff["validate + diff"]
+```
+
+---
+
+## Documentation
+
+| Guide | What You'll Find |
+|---|---|
+| **[Architecture & Epistemic Design](docs/ARCHITECTURE.md)** | Core design philosophy, dataflow, anti-failure-funnel guardrails, and recompute vs. re-simulate boundaries. |
+| **[Iterative Loop (`Hybrid C+D`)](docs/ITERATIVE_LOOP.md)** | Deep dive on `exoskeleton iterate`, anonymized empirical benchmark rationale, checkpointing, and Gatekeeper verification. |
+| **[Ledger, Audit & Chart Schemas](docs/SCHEMAS.md)** | Copy-pasteable YAML/JSON schemas for all 5 ledger files, `chart_specs.yaml`, `studies_audit.json`, and all validation rules. |
+| **[CLI Reference & Workflows](docs/CLI_AND_WORKFLOWS.md)** | Flag-by-flag reference for all 10 CLI commands, end-to-end living-synthesis playbook, Python API, and troubleshooting. |
+| **[Literature Notes (2025–2026)](docs/LIT_REVIEW_2025_2026.md)** | Synthesis of 2025–2026 agentic evidence-synthesis literature (with vintage-LLM caveats). |
+| **[Original Architecture Plan](docs/PLAN.md)** | Historical design plan tracing `v0.1` through `v1.0.0`. |
+
+---
 
 ## Quickstart
 
 ```bash
-pip install -e ".[dev]"
-pytest
+# Install with Word DOCX, 300-DPI charts, PDF/dense RAG, and pytest
+pip install -e ".[docx,charts,rag,dev]"
+pytest -v
 
-# 1. Audit local studies registry (outside this repo)
-exoskeleton audit /path/to/project/studies.yaml -o /path/to/derived/studies_audit.json
+# 1. Deterministically audit raw studies (all project files live outside this repo)
+exoskeleton audit /path/to/ledger/studies.yaml -o /path/to/derived/studies_audit.json
 
-# 2. Incrementally index & query a local full-text corpus (BM25 works offline; add --openai-embed for dense RRF)
+# 2. Incrementally index & query local papers (BM25 works offline; add --openai-embed for dense RRF)
 exoskeleton rag-index /path/to/rag_index /path/to/local_papers
 exoskeleton rag-query /path/to/rag_index "intervention cost effectiveness" -k 5
 
-# 3a. Run Hybrid C+D iterative investigative loop (dry-run by default; add --apply to commit validated patches)
+# 3. Run Hybrid C+D investigative loop (dry-run by default; inspect report, then add --apply to commit)
 exoskeleton iterate /path/to/ledger /path/to/studies_root /path/to/derived/iter_v2 \
   --studies-audit /path/to/derived/studies_audit.json \
-  --prior-baseline /path/to/releases/v1/WORKING_GROUP_BRIEF_v1_READER.md \
-  --draft /path/to/draft.md
+  --prior-baseline /path/to/releases/v1/READOUT_BRIEF_v1.md
 
-# 3b. Run independent fresh-context multi-LLM critics (closed-context logic/math + opt-in web literature scout)
-exoskeleton review /path/to/draft.md \
-  --context /path/to/derived/studies_audit.json /path/to/ledger/claims.yaml /path/to/ledger/facts.yaml \
-  --critics codex:logic_auditor claude:quantitative_auditor:sonnet \
-  --web-critics codex:literature_scout \
+# 4. Run optional fresh-context multi-LLM critics (closed-context logic + opt-in web literature scout)
+exoskeleton review /path/to/ledger/claims.yaml \
+  --context /path/to/derived/studies_audit.json /path/to/ledger/facts.yaml \
+  --critics codex:logic_auditor \
+  --web-critics claude:literature_scout:sonnet \
   --critiques-yaml /path/to/ledger/critiques.yaml \
   --notes-yaml /path/to/ledger/notes.yaml \
   --digest-out /path/to/derived/REVIEW_DIGEST.md
 
-# 4. Generate 300-DPI standard + bespoke LLM-authored figures
+# 5. Render 300-DPI standard + bespoke figures and publish brief + 4-Axis Packets + DOCX + ZIP
 exoskeleton charts /path/to/derived/figures \
   --studies-audit /path/to/derived/studies_audit.json \
   --ledger /path/to/ledger \
   --chart-specs /path/to/ledger/chart_specs.yaml
 
-# 5. Publish a FREE-FORM LLM-authored Markdown brief (--brief-md recommended; omit for YAML auto-draft)
-#    plus uniform 4-Axis Evidence Packets, styled Word DOCX, and manifest-verified ZIP
 exoskeleton publish /path/to/ledger /path/to/releases/v2 \
-  --brief-md /path/to/freeform_synthesis_brief.md \
+  --brief-md /path/to/freeform_brief.md \
   --studies-audit /path/to/derived/studies_audit.json \
   --figures-dir /path/to/derived/figures \
-  --brief-stem WORKING_GROUP_BRIEF_v2_READER \
+  --brief-stem READOUT_BRIEF_v2 \
   --docx \
-  --zip-out /path/to/releases/WorkingGroup_Packet_v2.zip
+  --zip-out /path/to/releases/Release_Packet_v2.zip
 
-# Or compile any standalone Markdown brief (+ figures) directly to a styled Word .docx
-exoskeleton docx /path/to/freeform_synthesis_brief.md -o /path/to/brief.docx
-
+# 6. Snapshot & diff releases deterministically
 exoskeleton validate /path/to/ledger --studies-audit /path/to/derived/studies_audit.json --snapshot-out /path/to/snapshots/v2.json
 exoskeleton diff /path/to/snapshots/v1.json /path/to/snapshots/v2.json
 ```
 
-## Layout
+---
+
+## Repository Layout
 
 ```text
 synthesis-exoskeleton/
+├── README.md
+├── pyproject.toml
 ├── docs/
-│   ├── PLAN.md                 # Minimal Bitter-Lesson architecture plan
-│   └── LIT_REVIEW_2025_2026.md # 2025-2026 literature notes (with vintage-LLM caveat)
+│   ├── ARCHITECTURE.md         # Core design, dataflow & anti-failure-funnel guardrails
+│   ├── ITERATIVE_LOOP.md       # Hybrid C+D investigative loop & benchmark rationale
+│   ├── SCHEMAS.md              # YAML ledger, chart_specs & studies_audit schemas
+│   ├── CLI_AND_WORKFLOWS.md    # Complete CLI reference, end-to-end playbook & troubleshooting
+│   ├── LIT_REVIEW_2025_2026.md # 2025-2026 literature notes
+│   └── PLAN.md                 # Original minimal architecture plan
 ├── src/exoskeleton/
 │   ├── ledger.py               # Minimal YAML ledger loader, validator & snapshot export
 │   ├── audit.py                # Deterministic study-output & CSV integrity auditor
 │   ├── rag.py                  # Incremental ligature-normalized SQLite FTS5 + dense RRF RAG
+│   ├── iterate.py              # Hybrid C+D investigative loop (triage -> investigators -> patch -> gatekeeper)
 │   ├── review.py               # Fresh-context multi-LLM critic panel + ratchet merge
-│   ├── iterate.py              # Hybrid C+D investigative loop (triage -> read-only investigators -> patch -> gatekeeper)
-│   ├── charts.py               # Reusable 300-DPI data-driven synthesis charts
-│   ├── publish.py              # Master Reader Brief, 4-Axis Evidence Packets, DOCX & ZIP
+│   ├── charts.py               # Reusable 300-DPI standard + custom figure runner
+│   ├── publish.py              # Master Brief, 4-Axis Evidence Packets, styled DOCX & ZIP
 │   ├── diff.py                 # Human-readable diff between release snapshots
 │   └── cli.py                  # CLI entrypoint (`exoskeleton`)
 └── tests/
-    └── test_exoskeleton.py     # Purely synthetic unit tests (zero real data)
+    ├── test_exoskeleton.py     # Purely synthetic core unit & regression tests
+    └── test_iterate.py         # Purely synthetic Hybrid C+D loop & gatekeeper tests
 ```

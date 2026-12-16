@@ -1,5 +1,7 @@
 # Synthesis Exoskeleton — Minimal Architecture Plan
 
+> **Status (`v1.0.0`):** All four milestones below — plus the empirically validated **Hybrid C+D** investigative loop (`exoskeleton iterate`), 300-DPI bespoke figure orchestration (`charts.py`), and styled DOCX/Evidence-Packet publishing (`publish.py`) — have now shipped. For current operational documentation, see [ARCHITECTURE.md](ARCHITECTURE.md), [ITERATIVE_LOOP.md](ITERATIVE_LOOP.md), [SCHEMAS.md](SCHEMAS.md), and [CLI_AND_WORKFLOWS.md](CLI_AND_WORKFLOWS.md).
+
 **Core Principle (Simplest Is Best / Bitter Lesson):**  
 Frontier LLMs improve rapidly. Heavy scaffolding engineered to patch older-generation LLM failure modes adds friction, cramps newer models, and ages poorly. Keep the deterministic layer **tiny, timeless, and domain-agnostic** — and keep all project data strictly outside this code repository.
 

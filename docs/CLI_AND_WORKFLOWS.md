@@ -1,0 +1,246 @@
+# CLI Reference, Workflows & Troubleshooting
+
+Complete command reference, end-to-end living-synthesis playbook, Python API quick reference, and operational best practices for `synthesis-exoskeleton v1.0.0`.
+
+---
+
+## 1. Installation & Optional Extras
+
+Requires Python `>=3.11`. Core installation depends only on `pyyaml`.
+
+```bash
+# Core (ledger, audit, diff, iterate, review via CLI providers, BM25 RAG)
+pip install -e .
+
+# Recommended full local workstation install
+pip install -e ".[docx,charts,rag,dev]"
+
+# Optional direct SDK API providers (if not using CLI tools)
+pip install -e ".[api]"
+```
+
+| Extra | Packages | Unlocks |
+|---|---|---|
+| *(core)* | `pyyaml` | `validate`, `audit`, `diff`, `iterate`, `review`, `rag-index`/`rag-query` (BM25), Markdown `publish` |
+| `[docx]` | `python-docx` | Publication-grade styled Word `.docx` export (`publish --docx`, `docx`) |
+| `[charts]` | `matplotlib` | 300-DPI standard figures (`charts`) |
+| `[rag]` | `openai`, `pypdf` | PDF text extraction + dense OpenAI embedding RRF fusion (`--openai-embed`) |
+| `[api]` | `openai`, `anthropic` | Direct `openai_api` and `anthropic_api` critic/iterate providers |
+| `[dev]` | `pytest` | Full offline synthetic test suite (`pytest -v`) |
+
+> **CLI Providers:** `codex`, `claude`, and `gemini` are invoked via subprocess with clean isolated environments (`CLAUDECODE` stripped and `~/.local/bin:/opt/homebrew/bin:/usr/local/bin` prepended to `PATH`). Ensure whichever CLI provider(s) you select are authenticated on your machine.
+
+---
+
+## 2. Complete CLI Reference (`exoskeleton`)
+
+### `exoskeleton audit`
+Deterministically inspects every study directory registered in `studies.yaml` (run metadata, `scenarios.csv` NaN/Inf/CrI integrity, holdout seals, governance appendix counts).
+
+```bash
+exoskeleton audit <studies_yaml> [-o <studies_audit.json>]
+```
+
+### `exoskeleton validate`
+Runs all epistemic and referential integrity checks on a local YAML ledger. Exits `0` on `PASS` and `1` on `FAIL` (never writes `--snapshot-out` on failure).
+
+```bash
+exoskeleton validate <ledger_dir> \
+  [--studies-audit <studies_audit.json>] \
+  [--snapshot-out <snapshots/vN.json>]
+```
+
+### `exoskeleton diff`
+Compares two exported JSON snapshots across `facts`, `studies`, `claims`, `critiques`, `notes`, and `studies_audit`.
+
+```bash
+exoskeleton diff <prev_snapshot.json> <curr_snapshot.json> [--json]
+```
+
+### `exoskeleton rag-index` & `exoskeleton rag-query`
+Incrementally indexes local `.pdf`, `.md`, `.txt`, and `.rst` corpora into a single ligature-normalized SQLite FTS5 database, with optional SHA-256 cached dense OpenAI embeddings fused via Reciprocal Rank Fusion (RRF).
+
+```bash
+# Offline BM25 index (fast, zero API calls)
+exoskeleton rag-index <index_dir> <file_or_dir> [<file_or_dir> ...]
+
+# Hybrid BM25 + dense embeddings (incremental: only hashes new/changed chunks)
+exoskeleton rag-index <index_dir> <file_or_dir> --openai-embed [--embed-model text-embedding-3-large]
+
+# Read-only multi-query RRF retrieval (fails loudly on missing index)
+exoskeleton rag-query <index_dir> "<query 1>" ["<query 2>" ...] [-k 8] [--openai-embed]
+```
+
+### `exoskeleton iterate`
+Runs the 4-stage **Hybrid C+D** investigative synthesis loop (see [ITERATIVE_LOOP.md](ITERATIVE_LOOP.md)). Non-destructive dry-run by default; validates via `validate_ledger()` before atomic commit when `--apply` is supplied.
+
+```bash
+exoskeleton iterate <ledger_dir> <studies_root> <out_dir> \
+  [--draft <draft.md>] \
+  [--prior-baseline <prev_brief.md>] \
+  [--studies-audit <studies_audit.json>] \
+  [--triage-provider codex] \
+  [--investigator-provider codex] \
+  [--patcher-provider claude] \
+  [--gatekeeper-provider codex] \
+  [--max-tickets 4] \
+  [--no-wildcard] \
+  [--max-rounds 1] \
+  [--no-resume] \
+  [--apply]
+```
+
+### `exoskeleton review`
+Runs independent fresh-context multi-LLM critics in parallel isolated temporary directories, separating concrete defect critiques (`critiques.yaml`) from open questions/blind spots (`notes.yaml`).
+
+```bash
+exoskeleton review <draft.md> \
+  [--context <file1> <file2> ...] \
+  [--critics <provider:role[:model]> ...] \
+  [--web-critics <provider:role[:model]> ...] \
+  [--allow-web] \
+  [--critiques-yaml <ledger/critiques.yaml>] \
+  [--notes-yaml <ledger/notes.yaml>] \
+  [--digest-out <REVIEW_DIGEST.md>]
+```
+
+Built-in critic roles (`ROLE_PROMPTS` in `review.py`):
+- `logic_auditor` — formal `derivation_chain` and `fact/study -> claim` anti-failure-funnel & confidence-laundering auditor (`link_ref`).
+- `quantitative_auditor` — unit, denominator, interval, arithmetic, and `>3×` cross-study divergence auditor.
+- `evidence_skeptic` — empirical skeptic checking over-extrapolations and omitted caveats.
+- `contrarian` — structural/mechanistic contrarian testing transportability and internal contradictions.
+- `literature_scout` — pair with `--web-critics` to cross-check recent trials/surveillance with verbatim URLs/DOIs/PMIDs.
+
+### `exoskeleton charts`
+Renders 300-DPI standard figures (scorecard, interval comparisons, observed-vs-predicted reality checks) plus bespoke LLM-authored Python chart scripts, writing `figures_manifest.json`.
+
+```bash
+exoskeleton charts <out_dir> \
+  [--studies-audit <studies_audit.json>] \
+  [--chart-specs <chart_specs.yaml>] \
+  [--ledger <ledger_dir>]
+```
+
+### `exoskeleton publish` & `exoskeleton docx`
+Validates the ledger, generates standalone per-claim 4-Axis Evidence Packets (`evidence_packets/<claim_id>.md` + index), packages a free-form LLM-authored Markdown brief (`--brief-md`, recommended) or YAML fallback draft, compiles a styled Word `.docx`, and optionally creates a manifest-verified `.zip` bundle.
+
+```bash
+exoskeleton publish <ledger_dir> <out_dir> \
+  [--brief-md <freeform_brief.md>] \
+  [--studies-audit <studies_audit.json>] \
+  [--narrative <narrative.yaml>] \
+  [--rag-hits <rag_hits_by_claim.json>] \
+  [--figures-dir <figures_dir>] \
+  [--brief-stem READOUT_BRIEF] \
+  [--docx] \
+  [--zip-out <release_bundle.zip>]
+
+# Standalone Markdown (+ embedded PNGs) -> styled Word .docx
+exoskeleton docx <brief.md> [-o <brief.docx>]
+```
+
+---
+
+## 3. End-to-End Living-Synthesis Playbook
+
+Recommended layout in your **project workspace** (kept strictly outside `synthesis-exoskeleton`):
+
+```text
+my_project/
+├── raw_studies/         # Raw simulation / analytical study directories (read-only input)
+├── papers/              # Local PDF/Markdown literature corpus
+├── ledger/              # Versioned YAML truth: facts, studies, claims, critiques, notes, chart_specs
+├── rag_index/           # Local SQLite HybridRAG database
+├── derived/             # studies_audit.json, iter_vN/, figures/, REVIEW_DIGEST.md
+├── snapshots/           # v1.json, v2.json, ...
+└── releases/            # v1/, v2/ (READOUT_BRIEF.docx, evidence_packets/, .zip)
+```
+
+### Step-by-Step Release Cycle (Wave N → Wave N+1)
+
+1. **Audit raw studies deterministically:**
+   ```bash
+   exoskeleton audit ledger/studies.yaml -o derived/studies_audit_v2.json
+   ```
+2. **Refresh local full-text RAG index (incremental):**
+   ```bash
+   exoskeleton rag-index rag_index papers/ --openai-embed
+   exoskeleton rag-query rag_index "core policy question" -k 8 --openai-embed
+   ```
+3. **Run Hybrid C+D investigative verification (dry-run → inspect → zero-cost apply):**
+   ```bash
+   exoskeleton iterate ledger/ raw_studies/ derived/iter_v2 \
+     --studies-audit derived/studies_audit_v2.json \
+     --prior-baseline releases/v1/READOUT_BRIEF_v1.md
+   # Inspect derived/iter_v2/ITERATION_REPORT.md, then commit from checkpoints:
+   exoskeleton iterate ledger/ raw_studies/ derived/iter_v2 \
+     --studies-audit derived/studies_audit_v2.json \
+     --prior-baseline releases/v1/READOUT_BRIEF_v1.md \
+     --apply
+   ```
+4. **Run targeted web literature scout (pass a compact claims extract, not a 40 KB brief):**
+   ```bash
+   exoskeleton review ledger/claims.yaml \
+     --context ledger/facts.yaml derived/studies_audit_v2.json \
+     --web-critics claude:literature_scout:sonnet \
+     --critiques-yaml ledger/critiques.yaml \
+     --notes-yaml ledger/notes.yaml \
+     --digest-out derived/WEB_SCOUT_DIGEST_v2.md
+   ```
+5. **Render 300-DPI standard + bespoke LLM-authored charts:**
+   ```bash
+   exoskeleton charts derived/figures_v2 \
+     --studies-audit derived/studies_audit_v2.json \
+     --ledger ledger/ \
+     --chart-specs ledger/chart_specs.yaml
+   ```
+6. **Author free-form executive brief (`derived/READOUT_BRIEF_v2.md`), publish & diff:**
+   ```bash
+   exoskeleton validate ledger/ --studies-audit derived/studies_audit_v2.json --snapshot-out snapshots/v2.json
+   exoskeleton diff snapshots/v1.json snapshots/v2.json > derived/DIFF_v1_to_v2.md
+   exoskeleton publish ledger/ releases/v2 \
+     --brief-md derived/READOUT_BRIEF_v2.md \
+     --studies-audit derived/studies_audit_v2.json \
+     --figures-dir derived/figures_v2 \
+     --brief-stem READOUT_BRIEF_v2 \
+     --docx \
+     --zip-out releases/Release_Packet_v2.zip
+   ```
+7. **Visual QA Gate (before sharing):**
+   - Inspect every PNG in `derived/figures_v2/` for clipped labels, overlapping legends, or truncated titles.
+   - Export `READOUT_BRIEF_v2.docx` to PDF and visually inspect every rendered page for clean table column widths, no orphan headings, and legible figure sizing.
+
+---
+
+## 4. Python API Quick Reference
+
+All major entrypoints are re-exported directly from `exoskeleton`:
+
+```python
+from exoskeleton import (
+    CriticSpec,
+    HybridRAG,
+    IterateConfig,
+    audit_studies_registry,
+    compile_docx,
+    diff_snapshots,
+    export_snapshot,
+    format_diff_markdown,
+    generate_standard_charts,
+    load_ledger,
+    publish_release,
+    run_blind_review_panel,
+    run_hybrid_iteration,
+    validate_ledger,
+)
+```
+
+---
+
+## 5. Troubleshooting & Best Practices
+
+- **Web-enabled critic times out on large drafts:** Pass a compact `claims.yaml` extract (instead of a 40 KB full narrative brief) to `exoskeleton review --web-critics ...` so the model spends its budget searching literature rather than re-reading prose.
+- **`validate_ledger()` fails with `marked 'high_confidence' while pivotal critique ... is 'open'`:** This is the anti-confidence-laundering guard working as designed. Either downgrade the claim's `tier` (e.g., to `directional_conditional` or `evidence_limited`) OR fix the underlying issue and mark the critique `status: resolved` with a non-empty `resolution`.
+- **`exoskeleton iterate --apply` refuses to commit:** Inspect `validation_errors` in `final_patch_plan.json` or Section 5 of `ITERATION_REPORT.md`. Fix the offending patch or ledger entry and re-run — checkpoints ensure already-verified stages do not need to re-run.
+- **Re-running `iterate` from scratch after major code/ledger changes:** Pass `--no-resume` or target a fresh `<out_dir>` so stale checkpoints are not reused.
+- **Keeping dense RAG private:** `HybridRAG.index_paths()` only embeds chunks belonging to files explicitly passed in that call, leaving offline-only documents strictly on BM25 without ever sending them to an external embedding API.
