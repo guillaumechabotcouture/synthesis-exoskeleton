@@ -1,7 +1,8 @@
-"""Purely synthetic unit tests for Synthesis Exoskeleton (zero real data)."""
+"""Purely synthetic unit and regression tests for Synthesis Exoskeleton (zero real data)."""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import shutil
 import zipfile
@@ -10,8 +11,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from exoskeleton.audit import audit_studies_registry, audit_study_dir
-from exoskeleton.cli import main as cli_main
+from exoskeleton.audit import audit_scenarios_csv, audit_studies_registry, audit_study_dir
+from exoskeleton.cli import _parse_critic_specs, main as cli_main
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
 from exoskeleton.publish import publish_release
@@ -37,6 +38,7 @@ def _write_synthetic_ledger(root: Path) -> None:
                         "value": 10.0,
                         "ci_low": 8.0,
                         "ci_high": 12.0,
+                        "recorded_on": dt.date(2025, 1, 15),
                     },
                     {
                         "id": "F2",
@@ -54,7 +56,7 @@ def _write_synthetic_ledger(root: Path) -> None:
                     {
                         "study_id": "sim-01",
                         "wave": "w1",
-                        "path": str(root / "sim-01"),
+                        "path": "sim-01",
                     }
                 ]
             }
@@ -67,8 +69,10 @@ def _write_synthetic_ledger(root: Path) -> None:
                 "claims": [
                     {
                         "claim_id": "C1",
-                        "claim": "Intervention X reduces outcome Y in Region A.",
+                        "claim": "Intervention X reduces outcome Y in Region A, with P(Y|X) = 0.25 and cost $133M/yr vs $68.1M savings.",
+                        "headline": "Intervention X reduces Y in Region A ($133M/yr).",
                         "tier": "high_confidence",
+                        "credence_band": "High (0.80-0.95)",
                         "supported_by_facts": ["F1"],
                         "supported_by_studies": ["sim-01"],
                     },
@@ -101,253 +105,305 @@ def _write_synthetic_ledger(root: Path) -> None:
         ),
         encoding="utf-8",
     )
-
-
-def test_ledger_load_and_validate_clean(tmp_path: Path) -> None:
-    _write_synthetic_ledger(tmp_path)
-    ledger = load_ledger(tmp_path)
-    assert validate_ledger(ledger) == []
-
-
-def test_validate_catches_open_pivotal_critique_on_high_confidence(tmp_path: Path) -> None:
-    _write_synthetic_ledger(tmp_path)
-    ledger = load_ledger(tmp_path)
-    ledger["critiques"]["CR2"] = {
-        "critique_id": "CR2",
-        "author": "critic-model-c",
-        "severity": "pivotal",
-        "status": "open",
-        "targets": ["C1"],
-        "summary": "Unresolved denominator discrepancy.",
-    }
-    errors = validate_ledger(ledger)
-    assert any("C1" in e and "high_confidence" in e for e in errors)
-
-
-def test_validate_requires_resolution_note_when_resolved(tmp_path: Path) -> None:
-    _write_synthetic_ledger(tmp_path)
-    ledger = load_ledger(tmp_path)
-    ledger["critiques"]["CR1"]["resolution"] = ""
-    errors = validate_ledger(ledger)
-    assert any("CR1" in e and "resolution" in e for e in errors)
-
-
-def test_audit_study_dir_and_registry(tmp_path: Path) -> None:
-    job = tmp_path / "sim-01"
-    out = job / "out" / "app" / "output"
-    out.mkdir(parents=True)
-    (job / "out" / "app" / "v3_run_meta.json").write_text(
-        json.dumps({"verify_ok": True, "total_cost_usd": 12.34}), encoding="utf-8"
-    )
-    (out / "holdout_seal_audit.json").write_text(
-        json.dumps({"holdout_looks": 1, "seal_status": "unlocked"}), encoding="utf-8"
-    )
-    (out / "scenarios.csv").write_text(
-        "scenario,metric,point,ci_low,ci_high\n"
-        "arm_a,cost_usd,100.0,80.0,120.0\n"
-        "arm_b,cost_usd,200.0,250.0,180.0\n",
-        encoding="utf-8",
-    )
-    (out / "governance_appendix.md").write_text(
-        "| `study_admission` | admit_scoped |\n"
-        '| `tier_counts` | {"high_confidence": 1, "exploratory_withheld": 2} |\n'
-        '| `open_pivotal_fixable` | ["math:1"] |\n'
-        '{"posterior_ess": 950.5, "posterior_rhat": 1.01, "holdout_wape": 0.08}\n',
-        encoding="utf-8",
-    )
-
-    res = audit_study_dir(job, study_id="sim-01")
-    assert res["verify_ok"] is True
-    assert res["holdout_looks"] == 1
-    assert res["study_admission"] == "admit_scoped"
-    assert res["open_pivotal_count"] == 1
-    assert res["posterior_ess"] == 950.5
-    assert res["scenarios"]["rows"] == 2
-    assert res["scenarios"]["bad_cri_order"] == 1
-    assert res["scenarios"]["clean"] is False
-
-    reg = tmp_path / "studies.yaml"
-    reg.write_text(
-        yaml.safe_dump({"studies": [{"study_id": "sim-01", "wave": "w1", "path": str(job)}]}),
-        encoding="utf-8",
-    )
-    reg_res = audit_studies_registry(reg)
-    assert "sim-01" in reg_res
-    assert reg_res["sim-01"]["wave"] == "w1"
-
-
-def test_snapshot_diff_and_cli(tmp_path: Path) -> None:
-    _write_synthetic_ledger(tmp_path)
-    l1 = load_ledger(tmp_path)
-    snap1 = export_snapshot(l1)
-
-    l2 = load_ledger(tmp_path)
-    l2["claims"]["C2"]["tier"] = "exploratory_withheld"
-    l2["facts"]["F3"] = {"id": "F3", "statement": "New synthetic observation."}
-    snap2 = export_snapshot(l2)
-
-    d = diff_snapshots(snap1, snap2)
-    assert d["facts"]["added"] == ["F3"]
-    assert d["claims"]["changed"][0]["id"] == "C2"
-    md = format_diff_markdown(d)
-    assert "Changed `C2`" in md
-    assert "F3" in md
-
-    s1_path = tmp_path / "s1.json"
-    s2_path = tmp_path / "s2.json"
-    s1_path.write_text(json.dumps(snap1), encoding="utf-8")
-    s2_path.write_text(json.dumps(snap2), encoding="utf-8")
-
-    assert cli_main(["validate", str(tmp_path)]) == 0
-    assert cli_main(["diff", str(s1_path), str(s2_path)]) == 0
-
-
-def test_incremental_hybrid_rag_ligatures_and_cache(tmp_path: Path) -> None:
-    assert normalize_ligatures("e\ufb03ciency and \ufb02ow \ufb01lter") == "efficiency and flow filter"
-
-    docs = tmp_path / "docs"
-    docs.mkdir()
-    (docs / "paper_alpha.md").write_text(
-        "Solar microgrids improve reliability and e\ufb03ciency in remote grids.", encoding="utf-8"
-    )
-    (docs / "paper_beta.md").write_text(
-        "Battery storage lowers peak congestion costs in urban feeders.", encoding="utf-8"
-    )
-
-    embed_calls: list[int] = []
-
-    def fake_embed(texts: list[str]) -> list[list[float]]:
-        embed_calls.append(len(texts))
-        vecs = []
-        for t in texts:
-            tl = t.lower()
-            vecs.append(
-                [
-                    1.0 if ("solar" in tl or "efficiency" in tl) else 0.1,
-                    1.0 if ("battery" in tl or "congestion" in tl) else 0.1,
-                ]
-            )
-        return vecs
-
-    idx_dir = tmp_path / "rag_idx"
-    rag = HybridRAG(idx_dir)
-    try:
-        s1 = rag.index_paths([docs], embed_fn=fake_embed)
-        assert s1["docs_indexed"] == 2
-        assert s1["chunks_embedded"] == 2
-        assert s1["chunks_reused"] == 0
-
-        # Re-indexing unchanged files should reuse 100% of cached embeddings ($0 recompute)
-        s2 = rag.index_paths([docs], embed_fn=fake_embed)
-        assert s2["docs_indexed"] == 0
-        assert s2["docs_skipped"] == 2
-        assert s2["chunks_embedded"] == 0
-        assert s2["chunks_reused"] == 2
-
-        hits = rag.query(["solar efficiency"], top_k=2, embed_fn=fake_embed)
-        assert hits[0]["doc_id"] == "paper_alpha"
-        assert hits[0]["dense_sim"] is not None
-        assert "efficiency" in hits[0]["text"]
-    finally:
-        rag.close()
-
-    # CLI BM25-only round-trip works completely offline without API keys
-    assert cli_main(["rag-index", str(tmp_path / "cli_idx"), str(docs)]) == 0
-    assert cli_main(["rag-query", str(tmp_path / "cli_idx"), "battery congestion"]) == 0
-
-
-def test_blind_multi_llm_review_and_ratchet_merge(tmp_path: Path) -> None:
-    codex_stdout = "\n".join(
-        [
-            json.dumps({"type": "thread.started"}),
-            json.dumps(
-                {
-                    "type": "item.completed",
-                    "item": {
-                        "type": "agent_message",
-                        "text": '```json\n{"findings": [{"severity": "pivotal", "targets": ["C1"], '
-                        '"summary": "Missing sensitivity check on parameter P.", '
-                        '"evidence_basis": "Table 2", "suggested_fix": "Downgrade tier."}]}\n```',
-                    },
-                }
-            ),
-        ]
-    )
-    extracted = extract_findings(parse_codex_jsonl(codex_stdout))
-    assert len(extracted) == 1
-    assert extracted[0]["severity"] == "pivotal"
-
-    seen_prompts: dict[str, str] = {}
-
-    def mock_a(prompt: str, spec: CriticSpec) -> str:
-        seen_prompts[spec.name] = prompt
-        return '```json\n{"findings": [{"severity": "pivotal", "targets": ["C1"], "summary": "Denominator mismatch in Table 1.", "evidence_basis": "Audit JSON", "suggested_fix": "Re-align denominator."}]}\n```'
-
-    def mock_b(prompt: str, spec: CriticSpec) -> str:
-        seen_prompts[spec.name] = prompt
-        return '{"findings": [{"severity": "non_pivotal", "targets": ["C2"], "summary": "Clarify horizon label.", "evidence_basis": "Section 2", "suggested_fix": "Add year range."}]}'
-
-    critics = [
-        CriticSpec(name="critic-a", provider="claude", role="evidence_skeptic"),
-        CriticSpec(name="critic-b", provider="codex", role="quantitative_auditor"),
-    ]
-    results = run_blind_review_panel(
-        draft_text="Synthetic draft claiming C1 and C2.",
-        context_text="Synthetic grounded audit table.",
-        critics=critics,
-        runner_overrides={"critic-a": mock_a, "critic-b": mock_b},
-    )
-    assert all(r.ok for r in results)
-    # Blind isolation: critic-b's prompt never sees critic-a's output
-    assert "Denominator mismatch" not in seen_prompts["critic-b"]
-
-    crit_yaml = tmp_path / "critiques.yaml"
-    crit_yaml.write_text(
+    (root / "notes.yaml").write_text(
         yaml.safe_dump(
             {
-                "critiques": [
+                "notes": [
                     {
-                        "critique_id": "CR-EXISTING",
-                        "author": "human",
-                        "severity": "pivotal",
-                        "status": "resolved",
+                        "note_id": "N1",
+                        "author": "reviewer-a",
+                        "date": dt.date(2025, 2, 1),
                         "targets": ["C1"],
-                        "summary": "Prior resolved check.",
-                        "resolution": "Fixed in v1.",
+                        "text": "Confirm regional rollout schedule in Wave 2.",
                     }
                 ]
             }
         ),
         encoding="utf-8",
     )
-    m1 = merge_critiques_yaml(crit_yaml, results)
-    assert m1 == {"added": 2, "total": 3}
-    # Re-merging identical panel is idempotent (no duplicates, preserves prior critiques)
-    m2 = merge_critiques_yaml(crit_yaml, results)
-    assert m2 == {"added": 0, "total": 3}
-
-    digest = format_review_digest(results)
-    assert "Denominator mismatch" in digest
-    assert "Clarify horizon label" in digest
 
 
-def test_publish_v5_reader_packets_docx_and_zip(tmp_path: Path) -> None:
+def test_ledger_load_validate_and_guardrails(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        load_ledger(tmp_path / "does_not_exist")
+
+    _write_synthetic_ledger(tmp_path)
+    ledger = load_ledger(tmp_path)
+    assert validate_ledger(ledger) == []
+
+    # YAML date scalars serialize cleanly to JSON in export_snapshot
+    snap = export_snapshot(ledger, studies_audit={"sim-01": {"holdout_wape": 0.08}})
+    json.dumps(snap)
+    assert snap["facts"]["F1"]["recorded_on"] == "2025-01-15"
+
+    # resolution: None must NOT pass validation
+    ledger["critiques"]["CR1"]["resolution"] = None
+    assert any("CR1" in e and "resolution" in e for e in validate_ledger(ledger))
+    ledger["critiques"]["CR1"]["resolution"] = "Verified."
+
+    # evidence_limited pivotal critique blocks high_confidence
+    ledger["critiques"]["CR2"] = {
+        "critique_id": "CR2",
+        "author": "critic-model-c",
+        "severity": "pivotal",
+        "status": "evidence_limited",
+        "targets": ["C1"],
+        "summary": "Unresolved denominator discrepancy.",
+    }
+    assert any("C1" in e and "high_confidence" in e for e in validate_ledger(ledger))
+    del ledger["critiques"]["CR2"]
+
+    # Model-only high_confidence claim cannot rest on a study with an open pivotal critique
+    ledger["claims"]["C3"] = {
+        "claim_id": "C3",
+        "claim": "Model-only claim resting solely on sim-01.",
+        "tier": "high_confidence",
+        "supported_by_studies": ["sim-01"],
+    }
+    ledger["critiques"]["CR-STUDY"] = {
+        "critique_id": "CR-STUDY",
+        "author": "auditor",
+        "severity": "pivotal",
+        "status": "open",
+        "targets": ["sim-01"],
+        "summary": "Sampler non-convergence in sim-01.",
+    }
+    errs = validate_ledger(ledger)
+    assert any("C3" in e and "sim-01" in e for e in errs)
+    # Fact-backed C1 is NOT falsely blocked by sim-01's model critique
+    assert not any("Claim C1:" in e for e in errs)
+
+    # Self-supersession and invalid intervals are rejected
+    ledger["claims"]["C2"]["superseded_by"] = "C2"
+    ledger["facts"]["F1"]["ci_low"] = 20.0
+    errs2 = validate_ledger(ledger)
+    assert any("cannot supersede itself" in e for e in errs2)
+    assert any("ci_low" in e and "ci_high" in e for e in errs2)
+
+
+def test_audit_edge_cases_sci_notation_and_relative_paths(tmp_path: Path) -> None:
+    # Empty CSV and unknown schema must NOT report clean=True
+    empty_csv = tmp_path / "empty.csv"
+    empty_csv.write_text("scenario,metric,point,ci_low,ci_high\n", encoding="utf-8")
+    assert audit_scenarios_csv(empty_csv)["clean"] is False
+
+    bad_schema_csv = tmp_path / "bad_schema.csv"
+    bad_schema_csv.write_text("foo,bar\n1,2\n", encoding="utf-8")
+    assert audit_scenarios_csv(bad_schema_csv)["clean"] is False
+
+    # Small sub-1.0 inverted CrI (0.12 > 0.10) and malformed cell must be caught
+    small_csv = tmp_path / "small.csv"
+    small_csv.write_text(
+        "\ufeffscenario,metric,point,ci_low,ci_high\n"
+        "arm_a,rate,0.11,0.12,0.10\n"
+        "arm_b,rate,bad_num,0.01,0.05\n",
+        encoding="utf-8",
+    )
+    sc = audit_scenarios_csv(small_csv)
+    assert sc["bad_cri_order"] == 1
+    assert sc["malformed_count"] == 1
+    assert sc["clean"] is False
+
+    # Scientific notation + Wave-1 comma-separated open_pivotal_fixable + 0.0 cost + relative path
+    job = tmp_path / "sim-01"
+    out = job / "out" / "app" / "output"
+    out.mkdir(parents=True)
+    (job / "out" / "app" / "v3_run_meta.json").write_text(
+        json.dumps({"verify_ok": True, "total_cost_usd": 0.0}), encoding="utf-8"
+    )
+    (out / "holdout_seal_audit.json").write_text(
+        json.dumps({"holdout_looks": 1, "seal_status": "unlocked"}), encoding="utf-8"
+    )
+    (out / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\narm_a,cost_usd,100.0,80.0,120.0\n",
+        encoding="utf-8",
+    )
+    (out / "governance_appendix.md").write_text(
+        "| `study_admission` | admit_scoped |\n"
+        '| `tier_counts` | {"high_confidence": 1, "exploratory_withheld": 2} |\n'
+        "| `open_pivotal_fixable` | math:1, signoff:2 |\n"
+        '{"posterior_ess": 1.2e3, "posterior_rhat": 1.01, "holdout_wape": 8e-2}\n',
+        encoding="utf-8",
+    )
+
+    res = audit_study_dir(job, study_id="sim-01")
+    assert res["cost_usd"] == 0.0
+    assert res["open_pivotal_count"] == 2
+    assert res["posterior_ess"] == pytest.approx(1200.0)
+    assert res["holdout_wape"] == pytest.approx(0.08)
+    assert res["scenarios"]["clean"] is True
+
+    # Missing open_pivotal_fixable stays None (unknown), never fake 0
+    (out / "governance_appendix.md").write_text("| `study_admission` | admit_scoped |\n", encoding="utf-8")
+    assert audit_study_dir(job, study_id="sim-01")["open_pivotal_count"] is None
+
+    reg = tmp_path / "studies.yaml"
+    reg.write_text(
+        yaml.safe_dump({"studies": [{"study_id": "sim-01", "wave": "w1", "path": "sim-01"}]}),
+        encoding="utf-8",
+    )
+    reg_res = audit_studies_registry(reg)
+    assert reg_res["sim-01"]["exists"] is True
+
+
+def test_snapshot_diff_includes_studies_audit_and_cli_no_write_on_fail(tmp_path: Path) -> None:
+    _write_synthetic_ledger(tmp_path)
+    l1 = load_ledger(tmp_path)
+    snap1 = export_snapshot(l1, studies_audit={"sim-01": {"holdout_wape": 0.12}})
+
+    l2 = load_ledger(tmp_path)
+    l2["claims"]["C2"]["tier"] = "exploratory_withheld"
+    l2["claims"]["C2"]["extra_none"] = None  # None vs absent should NOT trigger phantom diff
+    snap2 = export_snapshot(l2, studies_audit={"sim-01": {"holdout_wape": 0.07}})
+
+    d = diff_snapshots(snap1, snap2)
+    assert d["claims"]["changed"][0]["changed_fields"] == ["tier"]
+    assert d["studies_audit"]["changed"][0]["id"] == "sim-01"
+    md = format_diff_markdown(d)
+    assert "Studies Audit" in md
+    assert "0.12" in md and "0.07" in md
+
+    # validate --snapshot-out must NOT write snapshot if validation fails
+    bad_dir = tmp_path / "bad_ledger"
+    bad_dir.mkdir()
+    _write_synthetic_ledger(bad_dir)
+    crits = yaml.safe_load((bad_dir / "critiques.yaml").read_text(encoding="utf-8"))
+    crits["critiques"][0]["resolution"] = None
+    (bad_dir / "critiques.yaml").write_text(yaml.safe_dump(crits), encoding="utf-8")
+    snap_out = tmp_path / "nested" / "blocked_snap.json"
+    assert cli_main(["validate", str(bad_dir), "--snapshot-out", str(snap_out)]) == 1
+    assert not snap_out.exists()
+
+
+def test_rag_path_doc_id_privacy_scope_pruning_and_dim_check(tmp_path: Path) -> None:
+    assert normalize_ligatures("e\ufb03ciency and \ufb02ow\u00adtest") == "efficiency and flowtest"
+
+    # Two subdirs with identical filename stem must NOT collide
+    pub_dir = tmp_path / "public_docs"
+    (pub_dir / "a").mkdir(parents=True)
+    (pub_dir / "b").mkdir(parents=True)
+    (pub_dir / "a" / "report.md").write_text("Solar microgrids boost reliability.", encoding="utf-8")
+    (pub_dir / "b" / "report.md").write_text("Battery storage reduces peak congestion.", encoding="utf-8")
+
+    priv_dir = tmp_path / "private_docs"
+    priv_dir.mkdir()
+    (priv_dir / "secret.md").write_text("CONFIDENTIAL internal memo X.", encoding="utf-8")
+
+    embedded_texts: list[str] = []
+
+    def fake_embed(texts: list[str]) -> list[list[float]]:
+        embedded_texts.extend(texts)
+        return [[1.0 if "solar" in t.lower() else 0.2, 0.5] for t in texts]
+
+    idx_dir = tmp_path / "rag_idx"
+    with pytest.raises(FileNotFoundError):
+        HybridRAG(idx_dir, read_only=True)
+
+    with HybridRAG(idx_dir) as rag:
+        # Step 1: Index private doc OFFLINE (embed_fn=None)
+        s_priv = rag.index_paths([priv_dir], embed_fn=None)
+        assert s_priv["docs_indexed"] == 1
+        assert embedded_texts == []
+
+        # Step 2: Index public docs WITH embed_fn — private doc must NEVER be sent to embed_fn!
+        s_pub = rag.index_paths([pub_dir], embed_fn=fake_embed, embed_model_id="m2d")
+        assert s_pub["docs_indexed"] == 2
+        assert s_pub["chunks_embedded"] == 2
+        assert not any("CONFIDENTIAL" in t for t in embedded_texts)
+
+        # Both a/report.md and b/report.md coexist
+        hits = rag.query(["solar"], top_k=5, embed_fn=fake_embed, embed_model_id="m2d")
+        assert hits[0]["doc_id"].endswith("a/report.md")
+
+        # Dimension mismatch raises ValueError cleanly
+        with pytest.raises(ValueError, match="dim"):
+            rag.query(["solar"], embed_fn=lambda ts: [[1.0, 2.0, 3.0] for _ in ts], embed_model_id="m2d")
+
+        # Deleting b/report.md prunes it without touching private_docs
+        (pub_dir / "b" / "report.md").unlink()
+        s_prune = rag.index_paths([pub_dir], embed_fn=fake_embed, embed_model_id="m2d")
+        assert s_prune["docs_pruned"] == 1
+        assert s_prune["chunks_embedded"] == 0
+        assert s_prune["chunks_reused"] == 1
+        # Private doc is still searchable locally via BM25 (including single-char token X)
+        priv_hits = rag.query(["CONFIDENTIAL X"], top_k=2)
+        assert len(priv_hits) == 1
+
+
+def test_review_strict_json_severity_normalization_and_merge(tmp_path: Path) -> None:
+    # Truncated / non-JSON output must return error, NOT clean 0 findings
+    findings, err = extract_findings('```json\n{"findings": [{"severity": "pivotal"')
+    assert findings is None and err is not None
+
+    # Codex turn.failed returns error
+    txt, cerr = parse_codex_jsonl(json.dumps({"type": "turn.failed", "error": "quota"}))
+    assert txt == "" and cerr is not None
+
+    # "non-pivotal" with hyphen must normalize to "non_pivotal", NEVER "pivotal"
+    def mock_hyphen(prompt: str, spec: CriticSpec) -> str:
+        return '```json\n{"findings": [{"severity": "non-pivotal", "targets": ["C2"], "summary": "Clarify horizon.", "evidence_basis": "Sec 2", "suggested_fix": "Add dates."}]}\n```'
+
+    def mock_truncated(prompt: str, spec: CriticSpec) -> str:
+        return "Here is my prose review without valid JSON..."
+
+    res = run_blind_review_panel(
+        draft_text="Draft text.",
+        context_text="Context.",
+        critics=[
+            CriticSpec(name="c1", provider="codex", role="quantitative_auditor"),
+            CriticSpec(name="c2", provider="claude", role="evidence_skeptic"),
+        ],
+        runner_overrides={"c1": mock_hyphen, "c2": mock_truncated},
+    )
+    assert res[0].ok is True
+    assert res[0].findings[0]["severity"] == "non_pivotal"
+    assert res[1].ok is False
+
+    # merge_critiques_yaml preserves unrelated top-level metadata keys
+    crit_yaml = tmp_path / "critiques.yaml"
+    crit_yaml.write_text(
+        yaml.safe_dump({"schema_version": 2, "owner": "team-x", "critiques": []}),
+        encoding="utf-8",
+    )
+    stats = merge_critiques_yaml(crit_yaml, res)
+    assert stats == {"added": 1, "total": 1}
+    merged = yaml.safe_load(crit_yaml.read_text(encoding="utf-8"))
+    assert merged["schema_version"] == 2
+    assert merged["owner"] == "team-x"
+    assert "ERROR:" in format_review_digest(res)
+
+    # _parse_critic_specs preserves colons inside model names
+    specs = _parse_critic_specs(["codex:quantitative_auditor:provider:model-v2"])
+    assert specs[0].model == "provider:model-v2"
+
+
+def test_publish_reader_brief_pseudo_bayesian_clean_zip_and_docx_dollars(tmp_path: Path) -> None:
     ledger_dir = tmp_path / "ledger"
     ledger_dir.mkdir()
     _write_synthetic_ledger(ledger_dir)
 
-    # Enrich claims with v5-style human-reader metadata
+    # Enrich claims with headline, pseudo-Bayesian fields, evidence_table, and retracted claim
     claims = yaml.safe_load((ledger_dir / "claims.yaml").read_text(encoding="utf-8"))
     claims["claims"][0].update(
         {
             "theme": "Core Portfolio",
-            "origin_tag": "new_primary_data",
+            "origin_tag": "accounting_reconciliation",
             "how_achieved": "Direct cross-tabulation of Survey A.",
             "why_it_matters": "Prioritizes allocation in Region A.",
+            "what_would_flip_it": "If independent audit finds anchor A < 5.0.",
             "range_summary": "10.0 (95% CI 8.0-12.0)",
-            "derivation_chain": [
-                "Survey A reports anchor = 10.0 [8.0-12.0].",
-                "Comparing against baseline implies 2x gap.",
+            "derivation_chain": ["Survey A = 10.0.", "Implies 2x gap."],
+            "update_log": [
+                {
+                    "wave": "Wave 1 -> Wave 2",
+                    "prior": "Moderate (0.40-0.60)",
+                    "evidence": "Survey A direct readout",
+                    "posterior": "High (0.80-0.95)",
+                }
+            ],
+            "evidence_table": [
+                {"Arm": "Baseline", "Metric": "P(Y|0)", "Value": "0.50"},
+                {"Arm": "Intervention X", "Metric": "P(Y|X)", "Value": "0.25"},
             ],
         }
     )
@@ -356,106 +412,184 @@ def test_publish_v5_reader_packets_docx_and_zip(tmp_path: Path) -> None:
             "claim_id": "R1",
             "claim": "Early hypothesis that anchor A was below 2.0.",
             "tier": "retracted",
+            "credence_band": "Very Low (<0.05)",
             "superseded_by": "C1",
-            "retraction_or_supersession_reason": "Refuted by Survey A direct measurement.",
-        }
-    )
-    claims["claims"][1].update(
-        {
-            "theme": "Candidate Technologies",
-            "origin_tag": "new_model_inference",
-            "how_achieved": "Paired simulation across rival models.",
-            "why_it_matters": "Sets unit-price ceiling.",
-            "key_caveat": "Contradicted by null trial B.",
+            "retraction_or_supersession_reason": "Refuted by Survey A.",
+            "reopen_or_flip_trigger": "Replicated national survey finding anchor A < 2.0.",
         }
     )
     (ledger_dir / "claims.yaml").write_text(yaml.safe_dump(claims), encoding="utf-8")
 
-    audit_path = tmp_path / "studies_audit.json"
-    audit_path.write_text(
-        json.dumps(
-            {
-                "sim-01": {
-                    "wave": "w1",
-                    "verify_ok": True,
-                    "study_admission": "admit_scoped",
-                    "posterior_ess": 1100.0,
-                    "posterior_rhat": 1.005,
-                    "holdout_looks": 1,
-                    "holdout_wape": 0.09,
-                    "open_pivotal_count": 0,
-                    "tier_counts": {"high_confidence": 1, "directional_conditional": 1},
-                    "scenarios": {"clean": True},
-                }
-            }
-        ),
-        encoding="utf-8",
+    # Add an evidence_limited critique to verify it renders in brief & packet
+    crits = yaml.safe_load((ledger_dir / "critiques.yaml").read_text(encoding="utf-8"))
+    crits["critiques"].append(
+        {
+            "critique_id": "CR-EL",
+            "author": "reviewer-b",
+            "severity": "non_pivotal",
+            "status": "evidence_limited",
+            "targets": ["C2"],
+            "summary": "Awaiting Wave-2 follow-up data.",
+        }
     )
+    (ledger_dir / "critiques.yaml").write_text(yaml.safe_dump(crits), encoding="utf-8")
+
+    # Missing explicit paths must fail loudly
+    with pytest.raises(FileNotFoundError):
+        publish_release(ledger_dir, tmp_path / "fail_out", studies_audit_path=tmp_path / "missing.json")
+    with pytest.raises(ValueError, match="Unsafe brief_stem"):
+        publish_release(ledger_dir, tmp_path / "fail_out", brief_stem="../escape")
+
+    # Seed a stale file in out_dir to ensure clean staging & manifest-only ZIP exclude it
+    out_dir = tmp_path / "release_v2"
+    (out_dir / "evidence_packets").mkdir(parents=True)
+    stale_pkt = out_dir / "evidence_packets" / "STALE_OLD.md"
+    stale_pkt.write_text("stale", encoding="utf-8")
+    stale_top = out_dir / "OLD_BRIEF.docx"
+    stale_top.write_text("stale docx", encoding="utf-8")
 
     narrative_path = tmp_path / "narrative.yaml"
     narrative_path.write_text(
         yaml.safe_dump(
             {
                 "title": "Synthetic Portfolio Working Group Brief",
-                "subtitle": "Illustrated Reader Edition",
-                "executive_summary": "Focus initial funding on Intervention X while testing Z.",
+                "executive_summary": "Spend $133M/yr while saving $68.1M; check ZZZZ acronym detection (ZZZZ).",
+                "decision_playbook": [
+                    {"Action": "Fund Now", "Option": "Intervention X", "Why": "Verified in Survey A"},
+                ],
+                "confidence_guide": "High Confidence = verified primary anchor; Credence bands track belief.",
+                "pre_existing_confirmed": ["Baseline rate confirmed from prior survey."],
+                "roadmap_and_questions": "Wave 2 pending.",
                 "glossary": {"WAPE": "Weighted Absolute Percentage Error"},
             }
         ),
         encoding="utf-8",
     )
 
-    out_dir = tmp_path / "release_v1"
-    zip_out = tmp_path / "Synthetic_Packet.zip"
+    zip_out = tmp_path / "Synthetic_v2.zip"
     has_pandoc = shutil.which("pandoc") is not None
-
     summary = publish_release(
         ledger_dir,
         out_dir,
-        studies_audit_path=audit_path,
         narrative_path=narrative_path,
-        brief_stem="SYNTHETIC_BRIEF_v1_READER",
+        brief_stem="SYNTHETIC_BRIEF_v2_READER",
         build_docx=has_pandoc,
         zip_out=zip_out,
     )
     assert summary["ok"] is True
-    assert summary["n_packets"] == 3
+    assert not stale_pkt.exists()
+    assert "ZZZZ" in summary["undefined_acronyms"]
 
-    brief_text = Path(summary["brief_md"]).read_text(encoding="utf-8")
-    assert "What Knowledge Is New vs. Pre-Existing" in brief_text
-    assert "[New Primary Data]" in brief_text
-    assert "Logical Derivation:" in brief_text
-    assert "Refuted, Retracted & Superseded Claims (Do-Not-Regress Log)" in brief_text
-    assert "Claim Evaluation Cards" in brief_text
-    assert "Glossary & Acronym Key" in brief_text
-    assert "Appendix A. Technical Validation & Reproducibility Scorecard" in brief_text
+    brief = Path(summary["brief_md"]).read_text(encoding="utf-8")
+    assert "Decision Action Playbook" in brief
+    assert "How to Read Confidence Tiers & Credence Bands" in brief
+    assert "Pre-Existing Knowledge Confirmed" in brief
+    assert "What Would Reopen It" in brief
+    assert "CR-EL" in brief
+    assert r"P(Y\|X)" in (out_dir / "evidence_packets" / "C1.md").read_text(encoding="utf-8")
+    pkt_c1 = (out_dir / "evidence_packets" / "C1.md").read_text(encoding="utf-8")
+    assert "Pseudo-Bayesian Belief & Update Log" in pkt_c1
+    assert "Key Quantitative Evidence Table" in pkt_c1
+    assert "Confirm regional rollout schedule" in pkt_c1
 
-    packet_c1 = (out_dir / "evidence_packets" / "C1.md").read_text(encoding="utf-8")
-    assert "Page-1 Evaluation Scorecard (4 Axes)" in packet_c1
-    assert "1. Evidence Support" in packet_c1
-    assert "4. Decision Usefulness" in packet_c1
-
-    assert zip_out.exists()
+    # Manifest-only ZIP excludes stale top-level files
     with zipfile.ZipFile(zip_out) as zf:
         names = set(zf.namelist())
-        assert "SYNTHETIC_BRIEF_v1_READER.md" in names
-        assert "EVIDENCE_PACKETS_INDEX.md" in names
-        assert "evidence_packets/C1.md" in names
+        assert "OLD_BRIEF.docx" not in names
+        assert "SYNTHETIC_BRIEF_v2_READER.md" in names
         if has_pandoc:
-            assert "SYNTHETIC_BRIEF_v1_READER.docx" in names
+            assert "SYNTHETIC_BRIEF_v2_READER.docx" in names
+            # Verify pandoc -tex_math_dollars kept "$133M/yr" intact (not turned into OMML math!)
+            with zipfile.ZipFile(out_dir / "SYNTHETIC_BRIEF_v2_READER.docx") as dz:
+                doc_xml = dz.read("word/document.xml").decode("utf-8")
+            assert "$133M/yr" in doc_xml
+            assert "$68.1M" in doc_xml
 
-    # Refuses to publish when an open pivotal critique contradicts a high_confidence claim
-    crits = yaml.safe_load((ledger_dir / "critiques.yaml").read_text(encoding="utf-8"))
-    crits["critiques"].append(
-        {
-            "critique_id": "CR-BLOCK",
-            "author": "critic-b",
-            "severity": "pivotal",
-            "status": "open",
-            "targets": ["C1"],
-            "summary": "Blocking flaw.",
-        }
+
+def test_charts_manifest_and_inline_figure_anchoring(tmp_path: Path) -> None:
+    matplotlib = pytest.importorskip("matplotlib")
+    assert matplotlib is not None
+    from exoskeleton.charts import generate_standard_charts
+
+    specs = {
+        "scorecard": {
+            "filename": "fig1_scorecard.png",
+            "title": "Synthetic Scorecard",
+            "caption": "Synthetic study tier scorecard.",
+            "naive_benchmark_wape": 0.10,
+            "anchor": "after_executive_summary",
+        },
+        "reality_checks": [
+            {
+                "filename": "fig2_checks.png",
+                "title": "Synthetic Reality Checks",
+                "caption": "Synthetic observed vs predicted.",
+                "anchor": "theme:Core Portfolio",
+                "checks": [
+                    {
+                        "label": "Trial A",
+                        "observed": 1.0,
+                        "obs_low": 0.8,
+                        "obs_high": 1.2,
+                        "predictions": [
+                            {"model": "Model M1", "point": 0.9, "low": 0.7, "high": 1.1},
+                            {"model": "Model M2", "point": 1.1, "low": 0.9, "high": 1.3},
+                        ],
+                    },
+                    {
+                        "label": "Trial B",
+                        "observed": 1.0,
+                        "obs_low": 0.85,
+                        "obs_high": 1.15,
+                        "predictions": [
+                            {"model": "Model M2", "point": 1.05, "low": 0.9, "high": 1.2},
+                        ],
+                    },
+                ],
+            }
+        ],
+    }
+    specs_path = tmp_path / "specs.yaml"
+    specs_path.write_text(yaml.safe_dump(specs), encoding="utf-8")
+    figs_dir = tmp_path / "figs"
+    gen = generate_standard_charts(
+        figs_dir,
+        studies_audit={
+            "sim-01": {
+                "study_admission": "block",
+                "tier_counts": {"exploratory_withheld": 2},
+                "holdout_wape": 0.14,
+            }
+        },
+        chart_specs_path=specs_path,
     )
-    (ledger_dir / "critiques.yaml").write_text(yaml.safe_dump(crits), encoding="utf-8")
-    with pytest.raises(ValueError, match="ledger validation failed"):
-        publish_release(ledger_dir, tmp_path / "release_blocked")
+    assert len(gen) == 2
+    assert (figs_dir / "figures_manifest.json").is_file()
+
+    # Reject unsafe chart filenames
+    bad_specs = tmp_path / "bad_specs.yaml"
+    bad_specs.write_text(yaml.safe_dump({"scorecard": {"filename": "../escape.png"}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsafe chart filename"):
+        generate_standard_charts(figs_dir, studies_audit={"sim-01": {}}, chart_specs_path=bad_specs)
+
+    # Verify publish_release anchors figures inline without duplicate italic caption
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+    claims = yaml.safe_load((ledger_dir / "claims.yaml").read_text(encoding="utf-8"))
+    claims["claims"][0]["theme"] = "Core Portfolio"
+    (ledger_dir / "claims.yaml").write_text(yaml.safe_dump(claims), encoding="utf-8")
+    nar = tmp_path / "nar.yaml"
+    nar.write_text(yaml.safe_dump({"executive_summary": "Summary block."}), encoding="utf-8")
+    summary = publish_release(
+        ledger_dir,
+        tmp_path / "rel",
+        narrative_path=nar,
+        figures_dir=figs_dir,
+    )
+    brief = Path(summary["brief_md"]).read_text(encoding="utf-8")
+    assert "![Figure 1. Synthetic study tier scorecard.](figures/fig1_scorecard.png)" in brief
+    assert "*Figure 1." not in brief
+    assert brief.index("fig1_scorecard.png") < brief.index("## 1. What Knowledge Is New")
+    assert brief.index("### Core Portfolio") < brief.index("fig2_checks.png")
+

@@ -21,13 +21,21 @@ from exoskeleton.review import (
 )
 
 
+def _write_text_creating_parents(path: Path | str, content: str) -> Path:
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content, encoding="utf-8")
+    return p
+
+
 def _parse_critic_specs(raw_specs: list[str]) -> list[CriticSpec]:
-    """Parse `provider:role` or `provider:role:model` strings into CriticSpec objects."""
-    specs: list[str | CriticSpec] = []
+    """Parse `provider:role` or `provider:role:model` strings (model may contain `:`)."""
     out: list[CriticSpec] = []
     for idx, token in enumerate(raw_specs, start=1):
-        parts = [p.strip() for p in token.split(":")]
+        parts = [p.strip() for p in token.split(":", 2)]
         provider = parts[0]
+        if not provider:
+            raise ValueError(f"Empty provider in critic spec: {token!r}")
         role = parts[1] if len(parts) >= 2 and parts[1] else "contrarian"
         model = parts[2] if len(parts) >= 3 and parts[2] else None
         out.append(
@@ -38,7 +46,6 @@ def _parse_critic_specs(raw_specs: list[str]) -> list[CriticSpec]:
                 model=model,
             )
         )
-    del specs
     return out
 
 
@@ -51,7 +58,8 @@ def main(argv: list[str] | None = None) -> int:
 
     p_val = sub.add_parser("validate", help="Validate a local ledger directory.")
     p_val.add_argument("ledger_dir", help="Path to local ledger directory.")
-    p_val.add_argument("--snapshot-out", help="Optional path to write JSON snapshot.")
+    p_val.add_argument("--studies-audit", help="Optional studies_audit.json to embed in exported snapshot.")
+    p_val.add_argument("--snapshot-out", help="Optional path to write JSON snapshot (only written on PASS).")
 
     p_aud = sub.add_parser("audit", help="Deterministically audit studies in a local studies.yaml.")
     p_aud.add_argument("studies_yaml", help="Path to local studies.yaml file.")
@@ -63,12 +71,12 @@ def main(argv: list[str] | None = None) -> int:
     p_diff.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON instead of Markdown.")
 
     p_ri = sub.add_parser("rag-index", help="Incrementally index local documents into SQLite FTS5 (+ optional embeddings).")
-    p_ri.add_argument("index_dir", help="Local directory for SQLite index and embedding cache.")
+    p_ri.add_argument("index_dir", help="Local directory for SQLite index.")
     p_ri.add_argument("sources", nargs="+", help="Files or directories (.md, .txt, .pdf) to ingest.")
     p_ri.add_argument("--openai-embed", action="store_true", help="Also compute incremental OpenAI embeddings.")
     p_ri.add_argument("--embed-model", default="text-embedding-3-large", help="Embedding model name.")
 
-    p_rq = sub.add_parser("rag-query", help="Query a local HybridRAG index.")
+    p_rq = sub.add_parser("rag-query", help="Query a local HybridRAG index (read-only).")
     p_rq.add_argument("index_dir", help="Local directory containing corpus.sqlite.")
     p_rq.add_argument("queries", nargs="+", help="One or more query strings (fused via RRF).")
     p_rq.add_argument("-k", "--top-k", type=int, default=8, help="Number of results to return.")
@@ -87,7 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ch.add_argument("--studies-audit", help="Optional studies_audit.json path.")
     p_ch.add_argument("--chart-specs", help="Optional chart_specs.yaml path.")
 
-    p_pub = sub.add_parser("publish", help="Render Evidence Packets, v5-style Master Brief, and optional DOCX/ZIP.")
+    p_pub = sub.add_parser("publish", help="Render Evidence Packets, Master Reader Brief, and optional DOCX/ZIP.")
     p_pub.add_argument("ledger_dir", help="Path to local ledger directory.")
     p_pub.add_argument("out_dir", help="Output release directory.")
     p_pub.add_argument("--studies-audit", help="Optional studies_audit.json path.")
@@ -103,22 +111,28 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "validate":
         ledger = load_ledger(args.ledger_dir)
         errors = validate_ledger(ledger)
-        if args.snapshot_out:
-            Path(args.snapshot_out).write_text(
-                json.dumps(export_snapshot(ledger), indent=2), encoding="utf-8"
-            )
         counts = {k: len(v) for k, v in ledger.items()}
         status = "PASS" if not errors else "FAIL"
         print(f"[exoskeleton validate] {status} — {counts}")
         for err in errors:
             print(f"  ERROR: {err}")
-        return 0 if not errors else 1
+        if errors:
+            return 1
+        if args.snapshot_out:
+            studies_aud = None
+            if args.studies_audit:
+                studies_aud = json.loads(Path(args.studies_audit).read_text(encoding="utf-8"))
+            _write_text_creating_parents(
+                args.snapshot_out,
+                json.dumps(export_snapshot(ledger, studies_audit=studies_aud), indent=2),
+            )
+        return 0
 
     if args.command == "audit":
         results = audit_studies_registry(args.studies_yaml)
         payload = json.dumps(results, indent=2)
         if args.output:
-            Path(args.output).write_text(payload, encoding="utf-8")
+            _write_text_creating_parents(args.output, payload)
             print(f"[exoskeleton audit] Wrote {len(results)} studies to {args.output}")
         else:
             print(payload)
@@ -133,21 +147,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "rag-index":
         embed_fn = make_openai_embed_fn(model=args.embed_model) if args.openai_embed else None
-        rag = HybridRAG(args.index_dir)
-        try:
-            stats = rag.index_paths(args.sources, embed_fn=embed_fn)
-        finally:
-            rag.close()
+        with HybridRAG(args.index_dir) as rag:
+            stats = rag.index_paths(
+                args.sources,
+                embed_fn=embed_fn,
+                embed_model_id=args.embed_model,
+            )
         print(json.dumps(stats, indent=2))
         return 0
 
     if args.command == "rag-query":
         embed_fn = make_openai_embed_fn(model=args.embed_model) if args.openai_embed else None
-        rag = HybridRAG(args.index_dir)
-        try:
-            hits = rag.query(args.queries, top_k=args.top_k, embed_fn=embed_fn)
-        finally:
-            rag.close()
+        with HybridRAG(args.index_dir, read_only=True) as rag:
+            hits = rag.query(
+                args.queries,
+                top_k=args.top_k,
+                embed_fn=embed_fn,
+                embed_model_id=args.embed_model,
+            )
         print(json.dumps(hits, indent=2))
         return 0
 
@@ -164,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
             merge_stats = merge_critiques_yaml(args.critiques_yaml, results)
             print(f"[exoskeleton review] Merged critiques: {merge_stats}", file=sys.stderr)
         if args.digest_out:
-            Path(args.digest_out).write_text(digest, encoding="utf-8")
+            _write_text_creating_parents(args.digest_out, digest)
             print(f"[exoskeleton review] Wrote digest to {args.digest_out}", file=sys.stderr)
         else:
             print(digest)

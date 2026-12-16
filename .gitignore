@@ -18,7 +18,7 @@ venv/
 *.key
 credentials*.json
 
-# STRICT NO-DATA POLICY: never commit datasets, ledgers, papers, or outputs
+# STRICT NO-DATA POLICY: never commit project ledgers, datasets, indices, figures, or releases
 data/
 inputs/
 outputs/
@@ -26,8 +26,24 @@ ledger/
 projects/
 derived/
 releases/
+snapshots/
 papers/
 new_papers/
+rag_index/
+figures/
+evidence_packets/
+facts.yaml
+studies.yaml
+claims.yaml
+critiques.yaml
+notes.yaml
+narrative.yaml
+chart_specs.yaml
+studies_audit.json
+embeddings_cache.json
+figures_manifest.json
+REVIEW_DIGEST*.md
+*READER*
 *.csv
 *.tsv
 *.xlsx
@@ -36,12 +52,16 @@ new_papers/
 *.feather
 *.sqlite
 *.sqlite3
+*.sqlite-*
 *.db
+*.db-*
 *.npy
 *.npz
 *.pkl
 *.pickle
 *.pdf
+*.png
+*.svg
 *.docx
 *.pptx
 *.zip

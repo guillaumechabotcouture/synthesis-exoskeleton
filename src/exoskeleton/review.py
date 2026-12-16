@@ -1,8 +1,11 @@
 """Minimal fresh-context multi-LLM critic runner.
 
-Invokes independent frontier models in clean, isolated contexts (no shared chat
-history or debate bureaucracy), extracts structured findings, and appends them
-non-destructively into a project-local `critiques.yaml` (ratchet memory).
+Invariants enforced:
+  - True blind isolation: CLI critics execute inside a fresh empty temporary `cwd`
+    with `CLAUDECODE` stripped and `~/.local/bin:/opt/homebrew/bin` on PATH.
+  - Strict response parsing: truncated/malformed/prose-only outputs return `ok=False`
+    (never masquerading as `0 findings / clean bill of health`).
+  - Stable, target-aware critique IDs + atomic ratchet merge preserving existing keys.
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,14 +25,13 @@ import yaml
 
 ROLE_PROMPTS: dict[str, str] = {
     "evidence_skeptic": (
-        "Act as a clinical/empirical skeptic. Hunt for unverified assertions, "
-        "over-extrapolated trial or survey results, external counter-evidence, "
+        "Act as an empirical skeptic. Hunt for unverified assertions, "
+        "over-extrapolated study results, external counter-evidence, "
         "and caveats present in source summaries but omitted from the draft."
     ),
     "quantitative_auditor": (
-        "Act as a quantitative & health-economics auditor. Check unit/denominator "
-        "consistency, cashable vs. non-cashable savings, credible intervals, "
-        "budget-cap arithmetic, and cross-study divergences."
+        "Act as a quantitative & modeling auditor. Check unit and denominator "
+        "consistency, intervals, horizons, arithmetic identities, and cross-study divergences."
     ),
     "contrarian": (
         "Act as a structural & mechanistic contrarian. Look for omitted mechanisms, "
@@ -43,11 +46,11 @@ class CriticSpec:
     """Configuration for a single independent fresh-context critic."""
 
     name: str
-    provider: str  # claude | codex | gemini | openai_api | anthropic_api | custom
+    provider: str  # claude | codex | gemini | openai_api | anthropic_api
     role: str = "contrarian"
     model: str | None = None
     instructions: str | None = None
-    timeout_s: int = 300
+    timeout_s: int = 360
 
 
 @dataclass
@@ -76,14 +79,14 @@ def build_critic_prompt(
         f"{role_guidance}\n\n"
         "Review the DRAFT below against the GROUNDED CONTEXT. Do not assume the draft is right. "
         "Be concise, concrete, and cite exact numbers or IDs where relevant.\n\n"
-        "Return your critique as a JSON object inside a ```json fenced block with schema:\n"
+        "Return ONLY a JSON object inside a ```json fenced block with schema:\n"
         "{\n"
         '  "findings": [\n'
         "    {\n"
         '      "severity": "pivotal" | "non_pivotal",\n'
-        '      "targets": ["<claim_id_or_study_id>"],\n'
+        '      "targets": ["<claim_id_or_study_id_or_fact_id_or_general>"],\n'
         '      "summary": "<one-sentence concrete defect, omission, or contradiction>",\n'
-        '      "evidence_basis": "<exact data/table/trial/citation backing this critique>",\n'
+        '      "evidence_basis": "<exact data/table/study/citation backing this critique>",\n'
         '      "suggested_fix": "<what should change or be downgraded>"\n'
         "    }\n"
         "  ]\n"
@@ -96,9 +99,10 @@ def build_critic_prompt(
     )
 
 
-def parse_codex_jsonl(stdout: str) -> str:
-    """Extract the final assistant text from `codex exec --json` JSONL output."""
+def parse_codex_jsonl(stdout: str) -> tuple[str, str | None]:
+    """Extract final assistant text from `codex exec --json` JSONL; detect turn failures."""
     last_text = ""
+    fail_err: str | None = None
     for line in stdout.splitlines():
         s = line.strip()
         if not s.startswith("{"):
@@ -107,95 +111,142 @@ def parse_codex_jsonl(stdout: str) -> str:
             ev = json.loads(s)
         except ValueError:
             continue
-        if isinstance(ev, dict):
-            item = ev.get("item")
-            if isinstance(item, dict) and item.get("type") == "agent_message" and item.get("text"):
-                last_text = str(item["text"])
-            elif isinstance(ev.get("text"), str) and ev.get("type") in ("message", "result"):
-                last_text = ev["text"]
-    return last_text or stdout
+        if not isinstance(ev, dict):
+            continue
+        if ev.get("type") in ("turn.failed", "error"):
+            fail_err = json.dumps(ev)[:300]
+        item = ev.get("item")
+        if isinstance(item, dict) and item.get("type") == "agent_message" and item.get("text"):
+            last_text = str(item["text"])
+        elif isinstance(ev.get("text"), str) and ev.get("type") in ("message", "result"):
+            last_text = ev["text"]
+    if last_text:
+        return last_text, None
+    return "", fail_err or "codex JSONL contained no agent_message output"
 
 
-def extract_findings(raw_text: str) -> list[dict[str, Any]]:
-    """Extract structured findings from a ```json / ```yaml block or raw JSON response."""
+def extract_findings(raw_text: str) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Strictly parse `{"findings": [...]}` from fenced JSON or raw JSON.
+
+    Returns `(findings, None)` only when a valid envelope is present; otherwise
+    returns `(None, error_reason)` so truncated/garbled output NEVER looks clean.
+    """
     candidates: list[str] = []
-    for match in re.finditer(r"```(?:json|yaml)?\s*\n(.*?)```", raw_text, re.DOTALL | re.IGNORECASE):
+    # Prefer the LAST fenced json block (avoids earlier quoted snippets shadowing output)
+    fenced = list(re.finditer(r"```(?:json)?\s*\n(.*?)```", raw_text, re.DOTALL | re.IGNORECASE))
+    for match in reversed(fenced):
         candidates.append(match.group(1).strip())
-    candidates.append(raw_text.strip())
+    stripped = raw_text.strip()
+    if stripped.startswith("{"):
+        candidates.append(stripped)
 
     for cand in candidates:
         if not cand:
             continue
-        parsed: Any = None
         try:
             parsed = json.loads(cand)
         except ValueError:
-            try:
-                parsed = yaml.safe_load(cand)
-            except Exception:
-                continue
+            continue
         if isinstance(parsed, dict) and isinstance(parsed.get("findings"), list):
-            return [f for f in parsed["findings"] if isinstance(f, dict)]
-        if isinstance(parsed, list) and all(isinstance(x, dict) for x in parsed):
-            return parsed
-    return []
+            items = parsed["findings"]
+            if all(isinstance(x, dict) for x in items):
+                return items, None
+            return None, "malformed findings list (non-object element)"
+
+    return None, "no valid JSON `{\"findings\": [...]}` envelope found (truncated or non-JSON output)"
+
+
+def _normalize_severity(raw: Any) -> str:
+    s = str(raw if raw is not None else "non_pivotal").strip().lower().replace("-", "_").replace(" ", "_")
+    if s in ("non_pivotal", "not_pivotal", "minor", "low"):
+        return "non_pivotal"
+    if s in ("pivotal", "critical", "high", "pivotal_direction", "pivotal_magnitude"):
+        return "pivotal"
+    raise ValueError(f"Unrecognized critique severity: {raw!r}")
+
+
+def _build_clean_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.pop("CLAUDECODE", None)
+    extra_bins = [
+        str(Path.home() / ".local" / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+    ]
+    existing = env.get("PATH", "")
+    prefix = ":".join(b for b in extra_bins if b not in existing.split(":"))
+    env["PATH"] = f"{prefix}:{existing}" if prefix else existing
+    return env
 
 
 def _run_cli_subprocess(
     cmd: list[str],
     prompt: str,
-    cwd: Path | None,
     timeout_s: int,
 ) -> str:
-    proc = subprocess.run(
-        cmd,
-        input=prompt,
-        text=True,
-        capture_output=True,
-        cwd=str(cwd) if cwd else None,
-        timeout=timeout_s,
-        check=False,
-    )
+    with tempfile.TemporaryDirectory(prefix="exoskeleton_critic_") as isolated_cwd:
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            text=True,
+            capture_output=True,
+            cwd=isolated_cwd,
+            env=_build_clean_env(),
+            timeout=timeout_s,
+            check=False,
+        )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[-500:]
         raise RuntimeError(f"Command {cmd[0]} failed (rc={proc.returncode}): {err}")
     return proc.stdout
 
 
-def _invoke_provider(
-    prompt: str,
-    critic: CriticSpec,
-    cwd: Path | None = None,
-) -> str:
+def _invoke_provider(prompt: str, critic: CriticSpec) -> str:
     provider = critic.provider.lower()
 
     if provider == "claude":
-        cmd = ["claude", "--print"]
+        cmd = [
+            "claude",
+            "--print",
+            "--permission-mode=bypassPermissions",
+            "--disallowedTools=Write,Edit,Bash,WebFetch,WebSearch,Read,Glob,Grep",
+        ]
         if critic.model:
             cmd += ["--model", critic.model]
-        return _run_cli_subprocess(cmd, prompt, cwd, critic.timeout_s)
+        return _run_cli_subprocess(cmd, prompt, critic.timeout_s)
 
     if provider == "codex":
-        # Always pass prompt via stdin (`-`) to avoid Linux MAX_ARG_STRLEN (Errno 7).
         cmd = [
             "codex",
             "exec",
             "--sandbox",
             "read-only",
+            "--ephemeral",
             "--skip-git-repo-check",
             "--json",
         ]
         if critic.model:
             cmd += ["--model", critic.model]
         cmd.append("-")
-        raw = _run_cli_subprocess(cmd, prompt, cwd, critic.timeout_s)
-        return parse_codex_jsonl(raw)
+        raw = _run_cli_subprocess(cmd, prompt, critic.timeout_s)
+        text, err = parse_codex_jsonl(raw)
+        if err:
+            raise RuntimeError(err)
+        return text
 
     if provider == "gemini":
-        cmd = ["gemini"]
+        cmd = [
+            "gemini",
+            "--approval-mode",
+            "plan",
+            "--skip-trust",
+            "-o",
+            "text",
+        ]
         if critic.model:
             cmd += ["-m", critic.model]
-        return _run_cli_subprocess(cmd, prompt, cwd, critic.timeout_s)
+        cmd += ["-p", "Follow the review instructions provided via stdin."]
+        return _run_cli_subprocess(cmd, prompt, critic.timeout_s)
 
     if provider == "openai_api":
         from openai import OpenAI  # type: ignore
@@ -208,7 +259,10 @@ def _invoke_provider(
             model=critic.model or "gpt-4.1",
             messages=[{"role": "user", "content": prompt}],
         )
-        return resp.choices[0].message.content or ""
+        choice = resp.choices[0]
+        if getattr(choice, "finish_reason", None) == "length":
+            raise RuntimeError("openai_api response truncated (finish_reason=length)")
+        return choice.message.content or ""
 
     if provider == "anthropic_api":
         from anthropic import Anthropic  # type: ignore
@@ -219,9 +273,11 @@ def _invoke_provider(
         client = Anthropic(api_key=key, timeout=float(critic.timeout_s))
         resp = client.messages.create(
             model=critic.model or "claude-sonnet-4-5",
-            max_tokens=4096,
+            max_tokens=8192,
             messages=[{"role": "user", "content": prompt}],
         )
+        if getattr(resp, "stop_reason", None) == "max_tokens":
+            raise RuntimeError("anthropic_api response truncated (stop_reason=max_tokens)")
         parts = [b.text for b in resp.content if getattr(b, "type", "") == "text"]
         return "\n".join(parts)
 
@@ -233,48 +289,62 @@ def run_blind_review_panel(
     context_text: str,
     critics: Sequence[CriticSpec],
     *,
-    cwd: Path | None = None,
     runner_overrides: dict[str, Callable[[str, CriticSpec], str]] | None = None,
     max_workers: int | None = None,
 ) -> list[CriticResult]:
-    """Run independent critics in parallel fresh contexts (blind to each other)."""
+    """Run independent critics in parallel isolated fresh contexts."""
     overrides = runner_overrides or {}
 
     def _run_one(spec: CriticSpec) -> CriticResult:
         prompt = build_critic_prompt(draft_text, context_text, spec)
+        raw = ""
         try:
             fn = overrides.get(spec.name) or overrides.get(spec.provider)
-            raw = fn(prompt, spec) if fn is not None else _invoke_provider(prompt, spec, cwd=cwd)
-            findings = extract_findings(raw)
+            raw = fn(prompt, spec) if fn is not None else _invoke_provider(prompt, spec)
+            findings, parse_err = extract_findings(raw)
+            if parse_err is not None or findings is None:
+                return CriticResult(critic=spec, ok=False, raw_text=raw, findings=[], error=parse_err)
+
             normalized: list[dict[str, Any]] = []
-            for f in findings:
-                summary = str(f.get("summary", "")).strip()
+            for idx, f in enumerate(findings):
+                summary = str(f.get("summary") or "").strip()
                 if not summary:
-                    continue
-                sig = hashlib.sha256(f"{spec.name}|{summary}".encode("utf-8")).hexdigest()[:8]
-                sev = str(f.get("severity", "non_pivotal")).lower()
-                if sev not in ("pivotal", "non_pivotal"):
-                    sev = "pivotal" if "pivotal" in sev else "non_pivotal"
-                targets = f.get("targets", [])
-                if isinstance(targets, str):
-                    targets = [targets]
+                    return CriticResult(
+                        critic=spec,
+                        ok=False,
+                        raw_text=raw,
+                        findings=[],
+                        error=f"finding #{idx + 1} missing non-empty 'summary'",
+                    )
+                sev = _normalize_severity(f.get("severity"))
+                raw_targets = f.get("targets")
+                if raw_targets is None:
+                    targets = ["general"]
+                elif isinstance(raw_targets, str):
+                    targets = [raw_targets.strip()] if raw_targets.strip() else ["general"]
+                else:
+                    targets = [str(t).strip() for t in raw_targets if t is not None and str(t).strip()] or ["general"]
+
+                sig_payload = f"{spec.provider}|{spec.role}|{','.join(sorted(targets))}|{summary}"
+                sig = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:8]
                 normalized.append(
                     {
-                        "critique_id": f"CR-{spec.name}-{sig}",
+                        "critique_id": f"CR-{spec.provider}-{sig}",
                         "author": spec.name,
                         "provider": spec.provider,
+                        "model": spec.model,
                         "role": spec.role,
                         "severity": sev,
                         "status": "open",
-                        "targets": [str(t) for t in (targets or [])],
+                        "targets": targets,
                         "summary": summary,
-                        "evidence_basis": str(f.get("evidence_basis", "")).strip(),
-                        "suggested_fix": str(f.get("suggested_fix", "")).strip(),
+                        "evidence_basis": str(f.get("evidence_basis") or "").strip(),
+                        "suggested_fix": str(f.get("suggested_fix") or "").strip(),
                     }
                 )
             return CriticResult(critic=spec, ok=True, raw_text=raw, findings=normalized)
         except Exception as exc:
-            return CriticResult(critic=spec, ok=False, raw_text="", findings=[], error=str(exc))
+            return CriticResult(critic=spec, ok=False, raw_text=raw, findings=[], error=str(exc))
 
     results: list[CriticResult] = []
     workers = max_workers or max(1, min(len(critics), 4))
@@ -292,19 +362,25 @@ def merge_critiques_yaml(
     critiques_path: Path | str,
     panel_results: Sequence[CriticResult],
 ) -> dict[str, int]:
-    """Ratchet-append newly found critiques into `critiques.yaml` without erasing prior entries."""
+    """Atomically ratchet-append newly found critiques while preserving unrelated YAML keys."""
     path = Path(critiques_path)
+    doc: dict[str, Any] = {}
     existing: list[dict[str, Any]] = []
     if path.exists():
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
+            doc = dict(raw)
             existing = list(raw.get("critiques") or [])
         elif isinstance(raw, list):
             existing = list(raw)
+        elif raw is not None:
+            raise ValueError(f"{path}: unexpected YAML structure for critiques file")
 
     seen_ids = {str(item.get("critique_id")) for item in existing}
     added = 0
     for res in panel_results:
+        if not res.ok:
+            continue
         for finding in res.findings:
             cid = str(finding["critique_id"])
             if cid in seen_ids:
@@ -313,11 +389,14 @@ def merge_critiques_yaml(
             seen_ids.add(cid)
             added += 1
 
+    doc["critiques"] = existing
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        yaml.safe_dump({"critiques": existing}, sort_keys=False, allow_unicode=True),
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(
+        yaml.safe_dump(doc, sort_keys=False, allow_unicode=True),
         encoding="utf-8",
     )
+    os.replace(tmp_path, path)
     return {"added": added, "total": len(existing)}
 
 

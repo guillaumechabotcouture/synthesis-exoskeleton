@@ -1,17 +1,21 @@
 """Reusable, data-driven 300-DPI synthesis chart builders.
 
-Requires optional dependency `matplotlib` (lazy-imported so core CLI stays lean).
-Disables matplotlib `$` math-mode parsing globally so currency labels never glitch.
+Invariants enforced:
+  - Uses scoped matplotlib rc_context (no global state mutation) and closes figures in `finally`.
+  - Disables `$` math-mode parsing cleanly and formats log axes as plain numbers.
+  - Stable model-identity coloring across rows in observed-vs-predicted plots.
+  - Safe output filename checks (no traversal or collisions) and writes `figures_manifest.json`.
 """
 
 from __future__ import annotations
 
+import json
+import math
 from pathlib import Path
 from typing import Any, Sequence
 
 import yaml
 
-# Colorblind-safe editorial palette
 TIER_COLORS = {
     "high_confidence": "#1b7837",
     "directional_conditional": "#2166ac",
@@ -19,6 +23,28 @@ TIER_COLORS = {
     "exploratory_withheld": "#999999",
     "retracted": "#b2182b",
 }
+
+TIER_LABELS = {
+    "high_confidence": "High Confidence",
+    "directional_conditional": "Directional / Conditional",
+    "evidence_limited": "Evidence-Limited",
+    "exploratory_withheld": "Exploratory / Withheld",
+    "retracted": "Retracted",
+}
+
+_RC_STYLE = {
+    "text.parse_math": False,
+    "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
+    "axes.edgecolor": "#cccccc",
+    "axes.linewidth": 0.8,
+}
+
+
+def _safe_filename(name: str) -> str:
+    p = Path(name)
+    if p.is_absolute() or p.name != name or ".." in p.parts or "/" in name or "\\" in name:
+        raise ValueError(f"Unsafe chart filename: {name!r}")
+    return name
 
 
 def _import_matplotlib() -> tuple[Any, Any]:
@@ -28,10 +54,6 @@ def _import_matplotlib() -> tuple[Any, Any]:
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        plt.rcParams["text.parse_math"] = False
-        plt.rcParams["font.sans-serif"] = ["DejaVu Sans", "Arial", "Helvetica"]
-        plt.rcParams["axes.edgecolor"] = "#cccccc"
-        plt.rcParams["axes.linewidth"] = 0.8
         return matplotlib, plt
     except ImportError as exc:
         raise RuntimeError(
@@ -59,129 +81,191 @@ def plot_study_scorecard(
         ("directional_conditional", "Directional"),
         ("evidence_limited", "Evidence-Limited"),
         ("exploratory_withheld", "Exploratory / Withheld"),
+        ("retracted", "Retracted"),
     ]
 
-    fig_h = max(3.6, 0.55 * len(study_ids) + 1.8)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.5, fig_h), gridspec_kw={"width_ratios": [1.3, 1.0]})
+    with plt.rc_context(_RC_STYLE):
+        fig_h = max(3.8, 0.55 * len(study_ids) + 2.0)
+        fig, (ax1, ax2) = plt.subplots(
+            1, 2, figsize=(12.8, fig_h), gridspec_kw={"width_ratios": [1.3, 1.0]}
+        )
+        try:
+            y_pos = list(range(len(study_ids)))
+            labels = []
+            for sid in study_ids:
+                adm = studies_audit[sid].get("study_admission")
+                labels.append(f"{sid} [BLOCKED]" if adm == "block" else sid)
 
-    y_pos = list(range(len(study_ids)))
-    lefts = [0] * len(study_ids)
-    for tkey, tlabel in tiers:
-        vals = [int((studies_audit[sid].get("tier_counts") or {}).get(tkey, 0)) for sid in study_ids]
-        ax1.barh(y_pos, vals, left=lefts, color=TIER_COLORS[tkey], label=tlabel, height=0.62)
-        lefts = [a + b for a, b in zip(lefts, vals)]
+            lefts = [0] * len(study_ids)
+            for tkey, tlabel in tiers:
+                vals = [
+                    int((studies_audit[sid].get("tier_counts") or {}).get(tkey, 0))
+                    for sid in study_ids
+                ]
+                if tkey == "retracted" and not any(vals):
+                    continue
+                ax1.barh(y_pos, vals, left=lefts, color=TIER_COLORS[tkey], label=tlabel, height=0.62)
+                lefts = [a + b for a, b in zip(lefts, vals)]
 
-    ax1.set_yticks(y_pos)
-    ax1.set_yticklabels(study_ids, fontsize=9.5)
-    ax1.invert_yaxis()
-    ax1.set_xlabel("Formal Claims Count", fontsize=10)
-    ax1.set_title("Formal Epistemic Tier Breakdown", fontsize=11, fontweight="bold")
-    ax1.legend(
-        loc="upper center",
-        bbox_to_anchor=(0.5, -0.13),
-        ncol=2,
-        frameon=False,
-        fontsize=8.5,
-    )
-    ax1.grid(axis="x", linestyle="--", alpha=0.35)
-    ax1.spines["top"].set_visible(False)
-    ax1.spines["right"].set_visible(False)
+            ax1.set_yticks(y_pos)
+            ax1.set_yticklabels(labels, fontsize=9.5)
+            ax1.invert_yaxis()
+            ax1.set_xlabel("Formal Claims Count", fontsize=10)
+            ax1.set_title("Formal Epistemic Tier Breakdown", fontsize=11, fontweight="bold")
+            ax1.legend(
+                loc="upper center", bbox_to_anchor=(0.5, -0.14), ncol=2, frameon=False, fontsize=8.5
+            )
+            ax1.grid(axis="x", linestyle="--", alpha=0.35)
+            ax1.spines["top"].set_visible(False)
+            ax1.spines["right"].set_visible(False)
 
-    wapes = [studies_audit[sid].get("holdout_wape") for sid in study_ids]
-    bar_vals = [float(w) * 100.0 if w is not None else 0.0 for w in wapes]
-    bar_cols = []
-    for w in wapes:
-        if w is None:
-            bar_cols.append("#dddddd")
-        elif naive_benchmark_wape is not None and float(w) <= naive_benchmark_wape:
-            bar_cols.append("#1b7837")
-        else:
-            bar_cols.append("#d95f02")
+            wapes = []
+            for sid in study_ids:
+                w = studies_audit[sid].get("holdout_wape")
+                if w is not None and math.isfinite(float(w)):
+                    wapes.append(float(w))
+                else:
+                    wapes.append(None)
 
-    ax2.barh(y_pos, bar_vals, color=bar_cols, height=0.62)
-    for i, (w, bv) in enumerate(zip(wapes, bar_vals)):
-        lbl = f"{bv:.1f}%" if w is not None else "n/a"
-        ax2.text(bv + 0.8, i, lbl, va="center", fontsize=8.5, color="#333333")
-    if naive_benchmark_wape is not None:
-        bm_pct = naive_benchmark_wape * 100.0
-        ax2.axvline(bm_pct, color="#b2182b", linestyle="--", linewidth=1.4, label=f"Naive benchmark ({bm_pct:.1f}%)")
-        ax2.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), frameon=False, fontsize=8.5)
+            bar_vals = [w * 100.0 if w is not None else 0.0 for w in wapes]
+            bar_cols = []
+            for w in wapes:
+                if w is None:
+                    bar_cols.append("#dddddd")
+                elif naive_benchmark_wape is None:
+                    bar_cols.append("#2166ac")
+                elif w <= naive_benchmark_wape:
+                    bar_cols.append("#1b7837")
+                else:
+                    bar_cols.append("#d95f02")
 
-    ax2.set_yticks(y_pos)
-    ax2.set_yticklabels([""] * len(study_ids))
-    ax2.invert_yaxis()
-    ax2.set_xlabel("Holdout WAPE (%)", fontsize=10)
-    ax2.set_title("Out-of-Sample Forecast Error", fontsize=11, fontweight="bold")
-    ax2.set_xlim(0, max(bar_vals + [25.0]) * 1.22)
-    ax2.grid(axis="x", linestyle="--", alpha=0.35)
-    ax2.spines["top"].set_visible(False)
-    ax2.spines["right"].set_visible(False)
+            ax2.barh(y_pos, bar_vals, color=bar_cols, height=0.62)
+            max_x = max(bar_vals + [20.0])
+            if naive_benchmark_wape is not None:
+                bm_pct = naive_benchmark_wape * 100.0
+                max_x = max(max_x, bm_pct)
+                ax2.axvline(
+                    bm_pct,
+                    color="#b2182b",
+                    linestyle="--",
+                    linewidth=1.4,
+                    label=f"Benchmark ({bm_pct:.1f}%)",
+                )
+                ax2.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), frameon=False, fontsize=8.5)
 
-    fig.suptitle(title, fontsize=13, fontweight="bold", y=0.99)
-    fig.tight_layout(rect=[0, 0, 1, 0.94])
-    fig.savefig(out, dpi=300, bbox_inches="tight")
-    plt.close(fig)
+            for i, (w, bv) in enumerate(zip(wapes, bar_vals)):
+                lbl = f"{bv:.1f}%" if w is not None else "n/a"
+                ax2.text(bv + max_x * 0.02, i, lbl, va="center", fontsize=8.5, color="#333333")
+
+            ax2.set_yticks(y_pos)
+            ax2.set_yticklabels([""] * len(study_ids))
+            ax2.invert_yaxis()
+            ax2.set_xlabel("Holdout WAPE (%)", fontsize=10)
+            ax2.set_title("Out-of-Sample Forecast Error", fontsize=11, fontweight="bold")
+            ax2.set_xlim(0, max_x * 1.24)
+            ax2.grid(axis="x", linestyle="--", alpha=0.35)
+            ax2.spines["top"].set_visible(False)
+            ax2.spines["right"].set_visible(False)
+
+            fig.suptitle(title, fontsize=13, fontweight="bold", y=0.99)
+            fig.tight_layout(rect=[0, 0, 1, 0.94])
+            fig.savefig(out, dpi=300, bbox_inches="tight")
+        finally:
+            plt.close(fig)
     return out
 
 
 def plot_interval_comparison(
     items: Sequence[dict[str, Any]],
     out_path: Path | str,
-    title: str = "Intervention Estimates & Uncertainty Ranges",
+    title: str = "Estimates & Uncertainty Ranges",
     xlabel: str = "Estimate",
     thresholds: Sequence[tuple[float, str]] = (),
     log_scale: bool = False,
 ) -> Path:
-    """Horizontal point + interval forest plot with optional threshold lines."""
+    """Horizontal point + interval forest plot with tier legend and safe axis bounds."""
     _, plt = _import_matplotlib()
+    from matplotlib.lines import Line2D
+    from matplotlib.ticker import FuncFormatter
+
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if not items:
         raise ValueError("items is empty; cannot plot interval comparison")
 
-    fig_h = max(3.5, 0.55 * len(items) + 1.6)
-    fig, ax = plt.subplots(figsize=(10.5, fig_h))
+    with plt.rc_context(_RC_STYLE):
+        fig_h = max(3.8, 0.56 * len(items) + 2.0)
+        fig, ax = plt.subplots(figsize=(11.0, fig_h))
+        try:
+            labels = [str(it["label"]) for it in items]
+            y_pos = list(range(len(items)))
+            all_vals: list[float] = []
+            seen_tiers: list[str] = []
 
-    labels = [str(it["label"]) for it in items]
-    y_pos = list(range(len(items)))
+            for i, it in enumerate(items):
+                pt = float(it["point"])
+                lo = float(pt if it.get("low") is None else it["low"])
+                hi = float(pt if it.get("high") is None else it["high"])
+                if not all(math.isfinite(x) for x in (pt, lo, hi)):
+                    raise ValueError(f"Non-finite interval values for '{it['label']}'")
+                if log_scale and min(pt, lo, hi) <= 0:
+                    raise ValueError(f"Log-scale interval requires positive values for '{it['label']}'")
+                all_vals.extend([pt, lo, hi])
 
-    for i, it in enumerate(items):
-        pt = float(it["point"])
-        lo = float(it.get("low", pt))
-        hi = float(it.get("high", pt))
-        color = TIER_COLORS.get(str(it.get("tier", "")), str(it.get("color", "#2166ac")))
-        ax.plot([lo, hi], [i, i], color=color, linewidth=2.4, solid_capstyle="round")
-        ax.scatter([pt], [i], color=color, s=55, zorder=4)
-        note = it.get("annotation")
-        if note:
-            ax.text(hi, i, f"  {note}", va="center", fontsize=8.5, color="#333333")
+                tier_key = str(it.get("tier") or "")
+                color = TIER_COLORS.get(tier_key, str(it.get("color", "#2166ac")))
+                if tier_key in TIER_COLORS and tier_key not in seen_tiers:
+                    seen_tiers.append(tier_key)
 
-    for val, tlabel in thresholds:
-        ax.axvline(val, color="#666666", linestyle="--", linewidth=1.2, alpha=0.8)
-        ax.text(val, -0.55, tlabel, ha="center", va="bottom", fontsize=8.5, color="#444444")
+                ax.plot([lo, hi], [i, i], color=color, linewidth=2.4, solid_capstyle="round")
+                ax.scatter([pt], [i], color=color, s=55, zorder=4)
+                note = it.get("annotation")
+                if note:
+                    ax.text(hi, i, f"  {note}", va="center", fontsize=8.5, color="#333333")
 
-    if log_scale:
-        from matplotlib.ticker import FuncFormatter
+            for val, tlabel in thresholds:
+                all_vals.append(val)
+                ax.axvline(val, color="#666666", linestyle="--", linewidth=1.2, alpha=0.8)
+                ax.text(val, -0.55, tlabel, ha="center", va="bottom", fontsize=8.5, color="#444444")
 
-        ax.set_xscale("log")
-        ax.xaxis.set_major_formatter(
-            FuncFormatter(lambda x, _: f"{x:,.0f}" if x >= 1 else f"{x:g}")
-        )
-        max_hi = max(float(it.get("high", it["point"])) for it in items)
-        min_lo = min(float(it.get("low", it["point"])) for it in items)
-        ax.set_xlim(max(1e-3, min_lo * 0.65), max_hi * 4.5)
-    ax.set_yticks(y_pos)
-    ax.set_yticklabels(labels, fontsize=9.5)
-    ax.invert_yaxis()
-    ax.set_xlabel(xlabel, fontsize=10)
-    ax.set_title(title, fontsize=12, fontweight="bold", pad=16)
-    ax.grid(axis="x", linestyle="--", alpha=0.35)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
+            min_v, max_v = min(all_vals), max(all_vals)
+            if log_scale:
+                ax.set_xscale("log")
+                ax.xaxis.set_major_formatter(
+                    FuncFormatter(lambda x, _: f"{x:,.0f}" if x >= 1 else f"{x:g}")
+                )
+                ax.set_xlim(min_v * 0.65, max_v * 4.8)
+            else:
+                span = max(1e-9, max_v - min_v)
+                ax.set_xlim(min_v - 0.08 * span, max_v + 0.35 * span)
 
-    fig.tight_layout()
-    fig.savefig(out, dpi=300, bbox_inches="tight")
-    plt.close(fig)
+            if seen_tiers:
+                handles = [
+                    Line2D([0], [0], color=TIER_COLORS[t], marker="o", linewidth=2.4, label=TIER_LABELS[t])
+                    for t in seen_tiers
+                ]
+                ax.legend(
+                    handles=handles,
+                    loc="upper center",
+                    bbox_to_anchor=(0.5, -0.15),
+                    ncol=min(4, len(handles)),
+                    frameon=False,
+                    fontsize=8.5,
+                )
+
+            ax.set_yticks(y_pos)
+            ax.set_yticklabels(labels, fontsize=9.5)
+            ax.invert_yaxis()
+            ax.set_xlabel(xlabel, fontsize=10)
+            ax.set_title(title, fontsize=12, fontweight="bold", pad=16)
+            ax.grid(axis="x", linestyle="--", alpha=0.35)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
+
+            fig.tight_layout()
+            fig.savefig(out, dpi=300, bbox_inches="tight")
+        finally:
+            plt.close(fig)
     return out
 
 
@@ -190,58 +274,72 @@ def plot_observed_vs_predicted(
     out_path: Path | str,
     title: str = "External Reality Checks: Observed vs. Frozen Model Predictions",
     xlabel: str = "Effect Ratio / Metric",
+    observed_label: str = "Observed (95% CI)",
     null_line: float | None = 1.0,
 ) -> Path:
-    """Compare observed trial/survey benchmarks against one or more frozen models."""
+    """Compare observed trial/survey benchmarks against frozen models with stable model colors."""
     _, plt = _import_matplotlib()
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     if not checks:
         raise ValueError("checks is empty; cannot plot observed vs predicted")
 
-    fig_h = max(3.6, 0.78 * len(checks) + 1.8)
-    fig, ax = plt.subplots(figsize=(10.5, fig_h))
-    model_palette = ["#2166ac", "#d95f02", "#7570b3", "#1b9e77"]
-    legend_seen: set[str] = set()
+    model_palette = ["#2166ac", "#d95f02", "#7570b3", "#1b9e77", "#e7298a", "#66a61e"]
+    # Assign deterministic color and vertical slot by unique model identity across ALL rows
+    model_names: list[str] = []
+    for chk in checks:
+        for pred in chk.get("predictions", []):
+            pname = str(pred.get("model") or "Model")
+            if pname not in model_names:
+                model_names.append(pname)
+    model_to_idx = {name: idx for idx, name in enumerate(model_names)}
+    n_models = max(1, len(model_names))
+    slot_step = min(0.16, 0.55 / max(1, n_models))
 
-    for i, chk in enumerate(checks):
-        obs = float(chk["observed"])
-        obs_lo = float(chk.get("obs_low", obs))
-        obs_hi = float(chk.get("obs_high", obs))
-        lbl = "Observed (95% CI)" if "Observed" not in legend_seen else None
-        legend_seen.add("Observed")
-        ax.plot([obs_lo, obs_hi], [i - 0.14, i - 0.14], color="#111111", linewidth=2.5)
-        ax.scatter([obs], [i - 0.14], color="#111111", marker="D", s=55, zorder=5, label=lbl)
+    with plt.rc_context(_RC_STYLE):
+        fig_h = max(3.8, 0.85 * len(checks) + 1.8)
+        fig, ax = plt.subplots(figsize=(10.8, fig_h))
+        try:
+            legend_seen: set[str] = set()
+            for i, chk in enumerate(checks):
+                obs = float(chk["observed"])
+                obs_lo = float(obs if chk.get("obs_low") is None else chk["obs_low"])
+                obs_hi = float(obs if chk.get("obs_high") is None else chk["obs_high"])
+                lbl = observed_label if "Observed" not in legend_seen else None
+                legend_seen.add("Observed")
+                ax.plot([obs_lo, obs_hi], [i - 0.16, i - 0.16], color="#111111", linewidth=2.5)
+                ax.scatter([obs], [i - 0.16], color="#111111", marker="D", s=55, zorder=5, label=lbl)
 
-        preds = chk.get("predictions", [])
-        for j, pred in enumerate(preds):
-            pname = str(pred.get("model", f"Model {j + 1}"))
-            col = model_palette[j % len(model_palette)]
-            offset = 0.08 + j * 0.16
-            p_pt = float(pred["point"])
-            p_lo = float(pred.get("low", p_pt))
-            p_hi = float(pred.get("high", p_pt))
-            plbl = pname if pname not in legend_seen else None
-            legend_seen.add(pname)
-            ax.plot([p_lo, p_hi], [i + offset, i + offset], color=col, linewidth=2.0, alpha=0.85)
-            ax.scatter([p_pt], [i + offset], color=col, s=42, zorder=4, label=plbl)
+                for pred in chk.get("predictions", []):
+                    pname = str(pred.get("model") or "Model")
+                    midx = model_to_idx[pname]
+                    col = model_palette[midx % len(model_palette)]
+                    offset = 0.04 + midx * slot_step
+                    p_pt = float(pred["point"])
+                    p_lo = float(p_pt if pred.get("low") is None else pred["low"])
+                    p_hi = float(p_pt if pred.get("high") is None else pred["high"])
+                    plbl = pname if pname not in legend_seen else None
+                    legend_seen.add(pname)
+                    ax.plot([p_lo, p_hi], [i + offset, i + offset], color=col, linewidth=2.0, alpha=0.88)
+                    ax.scatter([p_pt], [i + offset], color=col, s=42, zorder=4, label=plbl)
 
-    if null_line is not None:
-        ax.axvline(null_line, color="#888888", linestyle=":", linewidth=1.2)
+            if null_line is not None:
+                ax.axvline(null_line, color="#888888", linestyle=":", linewidth=1.2)
 
-    ax.set_yticks(list(range(len(checks))))
-    ax.set_yticklabels([str(c["label"]) for c in checks], fontsize=9.5)
-    ax.invert_yaxis()
-    ax.set_xlabel(xlabel, fontsize=10)
-    ax.set_title(title, fontsize=12, fontweight="bold")
-    ax.legend(loc="best", frameon=True, fontsize=8.5)
-    ax.grid(axis="x", linestyle="--", alpha=0.35)
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
+            ax.set_yticks(list(range(len(checks))))
+            ax.set_yticklabels([str(c["label"]) for c in checks], fontsize=9.5)
+            ax.invert_yaxis()
+            ax.set_xlabel(xlabel, fontsize=10)
+            ax.set_title(title, fontsize=12, fontweight="bold")
+            ax.legend(loc="best", frameon=True, fontsize=8.5)
+            ax.grid(axis="x", linestyle="--", alpha=0.35)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
 
-    fig.tight_layout()
-    fig.savefig(out, dpi=300, bbox_inches="tight")
-    plt.close(fig)
+            fig.tight_layout()
+            fig.savefig(out, dpi=300, bbox_inches="tight")
+        finally:
+            plt.close(fig)
     return out
 
 
@@ -251,37 +349,47 @@ def generate_standard_charts(
     studies_audit: dict[str, dict[str, Any]] | None = None,
     chart_specs_path: Path | str | None = None,
 ) -> list[dict[str, str]]:
-    """Generate configured figures into `out_dir` and return figure manifest entries."""
+    """Generate configured figures into `out_dir` and write `figures_manifest.json`."""
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
     generated: list[dict[str, str]] = []
+    used_names: set[str] = set()
+
+    def _register(fname: str, caption: str, anchor: str | None = None) -> None:
+        if fname in used_names:
+            raise ValueError(f"Duplicate chart filename in specs: '{fname}'")
+        used_names.add(fname)
+        entry: dict[str, str] = {"filename": fname, "caption": caption}
+        if anchor:
+            entry["anchor"] = anchor
+        generated.append(entry)
 
     specs: dict[str, Any] = {}
-    if chart_specs_path and Path(chart_specs_path).exists():
-        specs = yaml.safe_load(Path(chart_specs_path).read_text(encoding="utf-8")) or {}
+    if chart_specs_path is not None:
+        cp = Path(chart_specs_path)
+        if not cp.is_file():
+            raise FileNotFoundError(f"Chart specs file does not exist: {cp}")
+        specs = yaml.safe_load(cp.read_text(encoding="utf-8")) or {}
 
     if studies_audit:
         sc_cfg = specs.get("scorecard", {})
-        p = plot_study_scorecard(
+        fname = _safe_filename(sc_cfg.get("filename", "fig1_study_scorecard.png"))
+        plot_study_scorecard(
             studies_audit,
-            dest / "fig1_study_scorecard.png",
+            dest / fname,
             title=sc_cfg.get("title", "Study Epistemic Scorecard & Validation Error"),
             naive_benchmark_wape=sc_cfg.get("naive_benchmark_wape"),
         )
-        generated.append(
-            {
-                "filename": p.name,
-                "caption": sc_cfg.get(
-                    "caption",
-                    "Formal claim-tier composition and out-of-sample forecast error across studies.",
-                ),
-            }
+        _register(
+            fname,
+            sc_cfg.get("caption", "Formal claim-tier composition and holdout error across studies."),
+            sc_cfg.get("anchor"),
         )
 
     for idx, ic in enumerate(specs.get("interval_charts", []), start=2):
-        fname = ic.get("filename", f"fig{idx}_intervals.png")
+        fname = _safe_filename(ic.get("filename", f"fig{idx}_intervals.png"))
         thresholds = [(float(t["value"]), str(t["label"])) for t in ic.get("thresholds", [])]
-        p = plot_interval_comparison(
+        plot_interval_comparison(
             ic["items"],
             dest / fname,
             title=ic.get("title", "Comparison Across Options"),
@@ -289,17 +397,19 @@ def generate_standard_charts(
             thresholds=thresholds,
             log_scale=bool(ic.get("log_scale", False)),
         )
-        generated.append({"filename": p.name, "caption": ic.get("caption", ic.get("title", fname))})
+        _register(fname, ic.get("caption", ic.get("title", fname)), ic.get("anchor"))
 
     for idx, rc in enumerate(specs.get("reality_checks", []), start=1):
-        fname = rc.get("filename", f"fig_reality_check_{idx}.png")
-        p = plot_observed_vs_predicted(
+        fname = _safe_filename(rc.get("filename", f"fig_reality_check_{idx}.png"))
+        plot_observed_vs_predicted(
             rc["checks"],
             dest / fname,
             title=rc.get("title", "Observed vs. Predicted Reality Checks"),
             xlabel=rc.get("xlabel", "Effect Ratio"),
+            observed_label=rc.get("observed_label", "Observed (95% CI)"),
             null_line=rc.get("null_line", 1.0),
         )
-        generated.append({"filename": p.name, "caption": rc.get("caption", rc.get("title", fname))})
+        _register(fname, rc.get("caption", rc.get("title", fname)), rc.get("anchor"))
 
+    (dest / "figures_manifest.json").write_text(json.dumps(generated, indent=2), encoding="utf-8")
     return generated

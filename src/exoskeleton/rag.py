@@ -1,14 +1,18 @@
-"""Minimal, incremental Hybrid RAG (SQLite FTS5 BM25 + optional dense RRF).
+"""Minimal, incremental Hybrid RAG stored cleanly in a single SQLite database.
 
-Works offline with SQLite FTS5 alone, and automatically fuses cosine dense
-similarity via Reciprocal Rank Fusion (RRF) when an embedding function is
-provided. Reuses cached vectors by chunk SHA-256 hash so unchanged text costs $0.
+Key invariants:
+  - Stable path-based `doc_id` (no filename-stem collisions across folders).
+  - Embeddings stored atomically inside SQLite keyed by `(chunk_sha256, model_id)`
+    with strict dimension validation (never mixes incompatible vector spaces).
+  - Privacy-safe incremental embedding: only chunks belonging to documents in the
+    current `index_paths()` call are sent to `embed_fn` (offline docs stay offline).
+  - Read-only mode for querying fails loudly on misspelled/missing index paths.
 """
 
 from __future__ import annotations
 
+import array
 import hashlib
-import json
 import math
 import os
 import re
@@ -27,13 +31,14 @@ _UNICODE_LIGATURES = {
     "\ufb04": "ffl",
     "\ufb05": "ft",
     "\ufb06": "st",
+    "\u00ad": "",  # PDF soft hyphen
 }
 _LIGATURE_RE = re.compile("|".join(re.escape(k) for k in _UNICODE_LIGATURES))
-_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-]{1,}")
+_FTS_TOKEN_RE = re.compile(r"[0-9A-Za-zÀ-ÖØ-öø-ÿ][0-9A-Za-zÀ-ÖØ-öø-ÿ_\-]*")
 
 
 def normalize_ligatures(text: str) -> str:
-    """Expand standard Unicode typographic ligatures often emitted by PDF extractors."""
+    """Expand standard Unicode typographic ligatures and strip PDF soft hyphens."""
     return _LIGATURE_RE.sub(lambda m: _UNICODE_LIGATURES[m.group(0)], text)
 
 
@@ -46,13 +51,11 @@ def _extract_file_text(path: Path) -> str:
     if suffix in (".md", ".txt", ".rst"):
         return normalize_ligatures(path.read_text(encoding="utf-8", errors="ignore"))
     if suffix == ".pdf":
-        # Prefer PyMuPDF (fitz) if installed, else pypdf; fail clearly if neither is available.
         try:
             import fitz  # type: ignore
 
-            doc = fitz.open(path)
-            pages = [page.get_text("text") for page in doc]
-            doc.close()
+            with fitz.open(path) as doc:
+                pages = [page.get_text("text") for page in doc]
             return normalize_ligatures("\n\n".join(pages))
         except ImportError:
             pass
@@ -109,34 +112,75 @@ def make_openai_embed_fn(
         for i in range(0, len(texts), batch_size):
             batch = texts[i : i + batch_size]
             resp = client.embeddings.create(model=model, input=batch)
-            out.extend([list(item.embedding) for item in resp.data])
+            ordered = sorted(resp.data, key=lambda d: getattr(d, "index", 0))
+            out.extend([list(item.embedding) for item in ordered])
         return out
 
     return _embed
 
 
 def _l2_normalize(vec: Sequence[float]) -> list[float]:
-    norm = math.sqrt(sum(x * x for x in vec))
+    if not vec:
+        raise ValueError("Empty embedding vector")
+    vals = [float(x) for x in vec]
+    if not all(math.isfinite(x) for x in vals):
+        raise ValueError("Embedding vector contains non-finite values")
+    norm = math.sqrt(sum(x * x for x in vals))
     if norm <= 1e-12:
-        return [0.0 for _ in vec]
-    return [x / norm for x in vec]
+        raise ValueError("Embedding vector has zero norm")
+    return [x / norm for x in vals]
+
+
+def _pack_vec(vec: Sequence[float]) -> bytes:
+    return array.array("f", vec).tobytes()
+
+
+def _unpack_vec(blob: bytes) -> array.array:
+    arr = array.array("f")
+    arr.frombytes(blob)
+    return arr
 
 
 def _dot(a: Sequence[float], b: Sequence[float]) -> float:
+    if len(a) != len(b):
+        raise ValueError(f"Embedding dimension mismatch: {len(a)} vs {len(b)}")
     return sum(x * y for x, y in zip(a, b))
 
 
-class HybridRAG:
-    """Incremental SQLite FTS5 + SHA-256 cached dense embedding index."""
+def _make_doc_id(fpath: Path, source_root: Path | None) -> str:
+    """Create a collision-free document identifier preserving relative subdirectory path."""
+    resolved = fpath.resolve()
+    if source_root is not None and source_root.is_dir():
+        try:
+            rel = resolved.relative_to(source_root.resolve())
+            return f"{source_root.resolve().name}/{rel.as_posix()}"
+        except ValueError:
+            pass
+    return resolved.as_posix()
 
-    def __init__(self, index_dir: Path | str):
+
+class HybridRAG:
+    """Incremental SQLite FTS5 + SQLite-stored model-scoped dense embedding index."""
+
+    def __init__(self, index_dir: Path | str, *, read_only: bool = False):
         self.index_dir = Path(index_dir)
-        self.index_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.index_dir / "corpus.sqlite"
-        self.emb_cache_path = self.index_dir / "embeddings_cache.json"
-        self.conn = sqlite3.connect(self.db_path)
-        self.conn.row_factory = sqlite3.Row
-        self._init_schema()
+        if read_only:
+            if not self.db_path.is_file():
+                raise FileNotFoundError(f"RAG index does not exist: {self.db_path}")
+            self.conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+            self.conn.row_factory = sqlite3.Row
+        else:
+            self.index_dir.mkdir(parents=True, exist_ok=True)
+            self.conn = sqlite3.connect(self.db_path)
+            self.conn.row_factory = sqlite3.Row
+            self._init_schema()
+
+    def __enter__(self) -> HybridRAG:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     def close(self) -> None:
         self.conn.close()
@@ -147,6 +191,7 @@ class HybridRAG:
             CREATE TABLE IF NOT EXISTS documents (
                 doc_id TEXT PRIMARY KEY,
                 path TEXT NOT NULL,
+                source_root TEXT NOT NULL DEFAULT '',
                 file_sha256 TEXT NOT NULL,
                 n_chunks INTEGER NOT NULL
             );
@@ -157,6 +202,13 @@ class HybridRAG:
                 chunk_sha256 TEXT NOT NULL,
                 text TEXT NOT NULL,
                 FOREIGN KEY (doc_id) REFERENCES documents(doc_id)
+            );
+            CREATE TABLE IF NOT EXISTS chunk_embeddings (
+                chunk_sha256 TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                dim INTEGER NOT NULL,
+                vec BLOB NOT NULL,
+                PRIMARY KEY (chunk_sha256, model_id)
             );
             CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
                 text,
@@ -174,32 +226,32 @@ class HybridRAG:
         )
         self.conn.commit()
 
-    def _load_emb_cache(self) -> dict[str, list[float]]:
-        if not self.emb_cache_path.exists():
-            return {}
-        return json.loads(self.emb_cache_path.read_text(encoding="utf-8"))
-
-    def _save_emb_cache(self, cache: dict[str, list[float]]) -> None:
-        self.emb_cache_path.write_text(json.dumps(cache), encoding="utf-8")
-
     def index_paths(
         self,
         paths: Sequence[Path | str],
         embed_fn: EmbedFn | None = None,
+        *,
+        embed_model_id: str = "default",
         chunk_words: int = 320,
         overlap_words: int = 60,
         extensions: tuple[str, ...] = (".md", ".txt", ".pdf"),
-    ) -> dict[str, int]:
-        """Incrementally ingest files/directories, skipping unchanged files & cached chunks."""
-        files: list[Path] = []
+        prune_deleted: bool = True,
+    ) -> dict[str, Any]:
+        """Incrementally ingest files/dirs; embed ONLY chunks belonging to these sources."""
+        file_entries: list[tuple[Path, Path | None]] = []
+        source_dirs: set[str] = set()
         for raw in paths:
             p = Path(raw)
+            if not p.exists():
+                raise FileNotFoundError(f"RAG source path does not exist: {p}")
             if p.is_file() and p.suffix.lower() in extensions:
-                files.append(p)
+                file_entries.append((p, None))
             elif p.is_dir():
+                rdir = str(p.resolve())
+                source_dirs.add(rdir)
                 for child in sorted(p.rglob("*")):
                     if child.is_file() and child.suffix.lower() in extensions:
-                        files.append(child)
+                        file_entries.append((child, p))
 
         existing = {
             row["doc_id"]: row["file_sha256"]
@@ -208,21 +260,40 @@ class HybridRAG:
 
         docs_added_or_updated = 0
         docs_skipped = 0
-        for fpath in files:
-            doc_id = fpath.stem
-            file_hash = hashlib.sha256(fpath.read_bytes()).hexdigest()
-            if existing.get(doc_id) == file_hash:
+        docs_pruned = 0
+        extraction_errors: list[str] = []
+        seen_doc_ids_by_root: dict[str, set[str]] = defaultdict(set)
+        scoped_doc_ids: set[str] = set()
+
+        for fpath, sroot in file_entries:
+            doc_id = _make_doc_id(fpath, sroot)
+            sroot_str = str(sroot.resolve()) if sroot is not None else ""
+            scoped_doc_ids.add(doc_id)
+            if sroot_str:
+                seen_doc_ids_by_root[sroot_str].add(doc_id)
+
+            raw_hash = hashlib.sha256(fpath.read_bytes()).hexdigest()
+            fingerprint = f"{raw_hash}|cw={chunk_words}|ov={overlap_words}"
+            if existing.get(doc_id) == fingerprint:
                 docs_skipped += 1
                 continue
 
-            text = _extract_file_text(fpath)
+            try:
+                text = _extract_file_text(fpath)
+            except Exception as exc:
+                extraction_errors.append(f"{fpath.name}: {exc}")
+                continue
             chunks = chunk_text(text, chunk_words=chunk_words, overlap_words=overlap_words)
+            if not chunks:
+                extraction_errors.append(f"{fpath.name}: extracted zero text chunks")
+                continue
+
             with self.conn:
                 self.conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
                 self.conn.execute(
-                    "INSERT OR REPLACE INTO documents(doc_id, path, file_sha256, n_chunks) "
-                    "VALUES (?, ?, ?, ?)",
-                    (doc_id, str(fpath), file_hash, len(chunks)),
+                    "INSERT OR REPLACE INTO documents(doc_id, path, source_root, file_sha256, n_chunks) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (doc_id, str(fpath.resolve()), sroot_str, fingerprint, len(chunks)),
                 )
                 for idx, ch in enumerate(chunks):
                     self.conn.execute(
@@ -230,44 +301,81 @@ class HybridRAG:
                         "VALUES (?, ?, ?, ?)",
                         (doc_id, idx, _sha256_text(ch), ch),
                     )
+            existing[doc_id] = fingerprint
             docs_added_or_updated += 1
 
+        if prune_deleted and source_dirs:
+            for rdir in source_dirs:
+                stored_ids = {
+                    row["doc_id"]
+                    for row in self.conn.execute(
+                        "SELECT doc_id FROM documents WHERE source_root = ?", (rdir,)
+                    )
+                }
+                stale_ids = stored_ids - seen_doc_ids_by_root.get(rdir, set())
+                for sid in sorted(stale_ids):
+                    with self.conn:
+                        self.conn.execute("DELETE FROM chunks WHERE doc_id = ?", (sid,))
+                        self.conn.execute("DELETE FROM documents WHERE doc_id = ?", (sid,))
+                    docs_pruned += 1
+
+        # Privacy-safe scoped embedding: ONLY embed chunks in `scoped_doc_ids`
         chunks_embedded = 0
         chunks_reused = 0
-        if embed_fn is not None:
-            cache = self._load_emb_cache()
+        if embed_fn is not None and scoped_doc_ids:
+            placeholders = ",".join("?" for _ in scoped_doc_ids)
             rows = list(
-                self.conn.execute("SELECT DISTINCT chunk_sha256, text FROM chunks")
+                self.conn.execute(
+                    f"SELECT DISTINCT chunk_sha256, text FROM chunks WHERE doc_id IN ({placeholders})",
+                    tuple(sorted(scoped_doc_ids)),
+                )
             )
+            cached = {
+                row["chunk_sha256"]
+                for row in self.conn.execute(
+                    "SELECT chunk_sha256 FROM chunk_embeddings WHERE model_id = ?",
+                    (embed_model_id,),
+                )
+            }
             missing_hashes: list[str] = []
             missing_texts: list[str] = []
             for row in rows:
                 h = row["chunk_sha256"]
-                if h in cache:
+                if h in cached:
                     chunks_reused += 1
                 else:
                     missing_hashes.append(h)
                     missing_texts.append(row["text"])
+
             if missing_texts:
                 vecs = embed_fn(missing_texts)
-                for h, v in zip(missing_hashes, vecs):
-                    cache[h] = _l2_normalize(v)
+                if len(vecs) != len(missing_hashes):
+                    raise RuntimeError(
+                        f"embed_fn returned {len(vecs)} vectors for {len(missing_hashes)} chunks"
+                    )
+                with self.conn:
+                    for h, v in zip(missing_hashes, vecs):
+                        nv = _l2_normalize(v)
+                        self.conn.execute(
+                            "INSERT OR REPLACE INTO chunk_embeddings(chunk_sha256, model_id, dim, vec) "
+                            "VALUES (?, ?, ?, ?)",
+                            (h, embed_model_id, len(nv), _pack_vec(nv)),
+                        )
                 chunks_embedded = len(missing_texts)
-                self._save_emb_cache(cache)
 
-        total_chunks = int(
-            self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
-        )
+        total_chunks = int(self.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0])
         return {
             "docs_indexed": docs_added_or_updated,
             "docs_skipped": docs_skipped,
+            "docs_pruned": docs_pruned,
             "total_chunks": total_chunks,
             "chunks_embedded": chunks_embedded,
             "chunks_reused": chunks_reused,
+            "extraction_errors": extraction_errors,
         }
 
-    def _bm25_search(self, query: str, limit: int = 50) -> list[int]:
-        tokens = _FTS_TOKEN_RE.findall(query)
+    def _bm25_search(self, query: str, limit: int = 80) -> list[int]:
+        tokens = _FTS_TOKEN_RE.findall(normalize_ligatures(query))
         if not tokens:
             return []
         fts_expr = " OR ".join(f'"{t}"' for t in dict.fromkeys(tokens))
@@ -289,38 +397,54 @@ class HybridRAG:
         queries: Sequence[str] | str,
         top_k: int = 8,
         embed_fn: EmbedFn | None = None,
+        *,
+        embed_model_id: str = "default",
         rrf_k: int = 60,
         unique_docs: bool = True,
     ) -> list[dict[str, Any]]:
-        """Retrieve top passages using FTS5 BM25 + optional dense cosine RRF."""
+        """Retrieve top passages using FTS5 BM25 + optional model-matched dense RRF."""
         q_list = [queries] if isinstance(queries, str) else [q for q in queries if q.strip()]
         if not q_list:
             return []
 
         rrf_scores: dict[int, float] = defaultdict(float)
         dense_sims: dict[int, float] = {}
+        cand_limit = max(80, top_k * 10)
 
-        # 1. Sparse BM25 over all queries
         for q in q_list:
-            for rank, cid in enumerate(self._bm25_search(q, limit=max(40, top_k * 5)), start=1):
+            for rank, cid in enumerate(self._bm25_search(q, limit=cand_limit), start=1):
                 rrf_scores[cid] += 1.0 / (rrf_k + rank)
 
-        # 2. Optional dense cosine search if embeddings are cached + embed_fn supplied
-        cache = self._load_emb_cache() if embed_fn is not None else {}
-        if embed_fn is not None and cache:
+        if embed_fn is not None:
             q_vecs = [_l2_normalize(v) for v in embed_fn(q_list)]
-            all_chunks = list(
-                self.conn.execute("SELECT chunk_id, chunk_sha256 FROM chunks")
+            q_dim = len(q_vecs[0])
+            emb_rows = list(
+                self.conn.execute(
+                    """
+                    SELECT c.chunk_id, e.dim, e.vec
+                    FROM chunks c
+                    JOIN chunk_embeddings e
+                      ON c.chunk_sha256 = e.chunk_sha256 AND e.model_id = ?
+                    """,
+                    (embed_model_id,),
+                )
             )
+            if not emb_rows:
+                raise RuntimeError(
+                    f"Dense search requested for embed_model_id='{embed_model_id}', "
+                    "but no cached embeddings exist for that model."
+                )
             for qv in q_vecs:
                 scored: list[tuple[float, int]] = []
-                for row in all_chunks:
-                    cvec = cache.get(row["chunk_sha256"])
-                    if cvec is not None:
-                        sim = _dot(qv, cvec)
-                        scored.append((sim, int(row["chunk_id"])))
+                for row in emb_rows:
+                    if int(row["dim"]) != q_dim:
+                        raise ValueError(
+                            f"Stored embedding dim {row['dim']} != query dim {q_dim} for model '{embed_model_id}'"
+                        )
+                    sim = _dot(qv, _unpack_vec(row["vec"]))
+                    scored.append((sim, int(row["chunk_id"])))
                 scored.sort(reverse=True)
-                for rank, (sim, cid) in enumerate(scored[: max(40, top_k * 5)], start=1):
+                for rank, (sim, cid) in enumerate(scored[:cand_limit], start=1):
                     rrf_scores[cid] += 1.0 / (rrf_k + rank)
                     dense_sims[cid] = max(dense_sims.get(cid, -1.0), sim)
 

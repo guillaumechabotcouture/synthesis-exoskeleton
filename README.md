@@ -63,7 +63,7 @@ synthesis-exoskeleton/
 │   ├── rag.py                  # Incremental ligature-normalized SQLite FTS5 + dense RRF RAG
 │   ├── review.py               # Fresh-context multi-LLM critic panel + ratchet merge
 │   ├── charts.py               # Reusable 300-DPI data-driven synthesis charts
-│   ├── publish.py              # v5-style Master Brief, 4-Axis Evidence Packets, DOCX & ZIP
+│   ├── publish.py              # Master Reader Brief, 4-Axis Evidence Packets, DOCX & ZIP
 │   ├── diff.py                 # Human-readable diff between release snapshots
 │   └── cli.py                  # CLI entrypoint (`exoskeleton`)
 └── tests/
