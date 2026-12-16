@@ -769,3 +769,31 @@ def test_freeform_brief_md_publish_docx_cli_and_critic_reflection(tmp_path: Path
     assert cli_main(["docx", str(freeform_md), "-o", str(standalone_docx)]) == 0
     assert standalone_docx.is_file()
 
+
+def test_docx_breaks_table_header_keep_and_list_restart(tmp_path: Path) -> None:
+    """DOCX renderer turns `<br>` into Word line breaks, pins headers with keep_with_next, and resets ordered lists."""
+    md = tmp_path / "format_check.md"
+    md.write_text(
+        "# Format Regression Test\n\n"
+        "## First List\n\n"
+        "1. First item\n"
+        "2. Second item\n\n"
+        "## Second List\n\n"
+        "1. Restarted first item\n"
+        "2. Restarted second item\n\n"
+        "## Table Check\n\n"
+        "| Col A | Col B |\n"
+        "| --- | --- |\n"
+        "| Row 1 | Line one<br>Line two<br/>Line three |\n",
+        encoding="utf-8",
+    )
+    out_docx = tmp_path / "format_check.docx"
+    assert cli_main(["docx", str(md), "-o", str(out_docx)]) == 0
+    with zipfile.ZipFile(out_docx) as dz:
+        xml = dz.read("word/document.xml").decode("utf-8")
+    assert "&lt;br&gt;" not in xml and "<br>" not in xml
+    assert "<w:br/>" in xml
+    assert "<w:keepNext/>" in xml
+    assert "ListNumber" not in xml and "Restarted first item" in xml
+
+

@@ -846,7 +846,8 @@ def _split_md_table_row(line: str) -> list[str]:
 
 def _strip_md_links_and_markup(text: str) -> str:
     """Convert `[label](href)` to `label` and strip basic markup for length estimation."""
-    no_links = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+    no_br = re.sub(r"<br\s*/?>", " ", text, flags=re.IGNORECASE)
+    no_links = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", no_br)
     return re.sub(r"[`*]", "", no_links)
 
 
@@ -933,38 +934,42 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
                 r._r.append(fld_end)
 
     def _add_runs(p, text: str, base_pt: float = 9.8, color=dark, bold_default: bool = False) -> None:
-        for part in inline_re.split(text):
-            if not part:
-                continue
-            if part.startswith("[") and "](" in part and part.endswith(")"):
-                lbl = part[1 : part.index("](")]
-                r = p.add_run(lbl)
-                r.bold, r.font.name, r.font.size, r.font.color.rgb = True, "Calibri", Pt(base_pt), link_blue
-                continue
-            if part.startswith("`") and part.endswith("`"):
-                r = p.add_run(part[1:-1])
-                r.font.name, r.font.size, r.font.color.rgb = "Menlo", Pt(max(7.8, base_pt - 1.0)), slate
-                r.bold = bold_default
-                continue
-            bold = part.startswith("**") and part.endswith("**")
-            ital = (not bold) and part.startswith("*") and part.endswith("*")
-            inner = part[2:-2] if bold else (part[1:-1] if ital else part)
-            # Recursively strip nested backticks inside bold/italic spans cleanly
-            if (bold or ital) and "`" in inner:
-                for sub in re.split(r"(`[^`]+`)", inner):
-                    if not sub:
-                        continue
-                    r = p.add_run(sub[1:-1] if (sub.startswith("`") and sub.endswith("`")) else sub)
-                    r.bold = bold or bold_default
-                    r.italic = ital
-                    r.font.name = "Menlo" if (sub.startswith("`") and sub.endswith("`")) else "Calibri"
-                    r.font.size = Pt(max(7.8, base_pt - 0.8) if sub.startswith("`") else base_pt)
-                    r.font.color.rgb = color
-                continue
-            r = p.add_run(inner)
-            r.bold = bold or bold_default
-            r.italic = ital
-            r.font.name, r.font.size, r.font.color.rgb = "Calibri", Pt(base_pt), color
+        segments = re.split(r"<br\s*/?>", text, flags=re.IGNORECASE)
+        for seg_idx, seg in enumerate(segments):
+            if seg_idx > 0:
+                p.add_run().add_break()
+            for part in inline_re.split(seg):
+                if not part:
+                    continue
+                if part.startswith("[") and "](" in part and part.endswith(")"):
+                    lbl = part[1 : part.index("](")]
+                    r = p.add_run(lbl)
+                    r.bold, r.font.name, r.font.size, r.font.color.rgb = True, "Calibri", Pt(base_pt), link_blue
+                    continue
+                if part.startswith("`") and part.endswith("`"):
+                    r = p.add_run(part[1:-1])
+                    r.font.name, r.font.size, r.font.color.rgb = "Menlo", Pt(max(7.8, base_pt - 1.0)), slate
+                    r.bold = bold_default
+                    continue
+                bold = part.startswith("**") and part.endswith("**")
+                ital = (not bold) and part.startswith("*") and part.endswith("*")
+                inner = part[2:-2] if bold else (part[1:-1] if ital else part)
+                # Recursively strip nested backticks inside bold/italic spans cleanly
+                if (bold or ital) and "`" in inner:
+                    for sub in re.split(r"(`[^`]+`)", inner):
+                        if not sub:
+                            continue
+                        r = p.add_run(sub[1:-1] if (sub.startswith("`") and sub.endswith("`")) else sub)
+                        r.bold = bold or bold_default
+                        r.italic = ital
+                        r.font.name = "Menlo" if (sub.startswith("`") and sub.endswith("`")) else "Calibri"
+                        r.font.size = Pt(max(7.8, base_pt - 0.8) if sub.startswith("`") else base_pt)
+                        r.font.color.rgb = color
+                    continue
+                r = p.add_run(inner)
+                r.bold = bold or bold_default
+                r.italic = ital
+                r.font.name, r.font.size, r.font.color.rgb = "Calibri", Pt(base_pt), color
 
     def _para(doc, sb: float, sa: float, *, style: str | None = None, align=None, line_sp: float = 1.12):
         p = doc.add_paragraph(style=style) if style else doc.add_paragraph()
@@ -1036,6 +1041,7 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
                 p.paragraph_format.space_after = Pt(1.5)
                 p.paragraph_format.line_spacing = 1.08
                 if r_idx == 0:
+                    p.paragraph_format.keep_with_next = True
                     _shade_cell(cell, "16325C")
                     clean_h = _strip_md_links_and_markup(val)
                     r = p.add_run(clean_h)
@@ -1157,7 +1163,17 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
 
         m_n = re.match(r"^(\s*)(\d+)\.\s+(.*)$", raw_ln)
         if m_n:
-            p = _para(doc, 1.5, 2.5, style="List Number", line_sp=1.10)
+            p = _para(doc, 1.5, 2.5, line_sp=1.10)
+            p.paragraph_format.left_indent = Inches(0.28)
+            p.paragraph_format.first_line_indent = Inches(-0.22)
+            p.paragraph_format.tab_stops.add_tab_stop(Inches(0.28))
+            r_num = p.add_run(f"{m_n.group(2)}.\t")
+            r_num.bold, r_num.font.name, r_num.font.size, r_num.font.color.rgb = (
+                True,
+                "Calibri",
+                Pt(9.6),
+                navy,
+            )
             _add_runs(p, m_n.group(3).strip(), base_pt=9.6, color=dark)
             i += 1
             continue
