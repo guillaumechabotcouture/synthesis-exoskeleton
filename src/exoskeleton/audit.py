@@ -57,7 +57,7 @@ _EXEMPT_HEADING_RE = re.compile(
 )
 
 _ENGINE_BURNIN_RE = re.compile(
-    r"\b(?:burn[_-]?in|equilib\w*|steady[_-]?state|stationar\w*|spin[_-]?up)\b",
+    r"\b(?:burn[_-]?in|nburn|dt_burn|equilib\w*|steady[_-]?state|stationar\w*|spin[_-]?up)\b",
     re.IGNORECASE,
 )
 
@@ -613,7 +613,13 @@ def _extract_rhat_ess(cal: dict[str, Any]) -> tuple[float | None, float | None]:
         "history",
         "note",
         "retry",
+        "restart",
+        "first_run",
         "attempt",
+        "fold1",
+        "fold2",
+        "fold3",
+        "_fold",
         "rolling_origin",
         "particle_filter",
         "state_space_likelihood",
@@ -999,12 +1005,19 @@ def audit_study_dir(study_dir: Path | str, study_id: str | None = None) -> dict[
     tier_counts = gov.get("tier_counts")
     if tier_counts is None:
         ans_json, _ = _load_json(out_dir / "answer.json")
-        if isinstance(ans_json, dict) and isinstance(ans_json.get("claim_tiers"), dict):
+        if isinstance(ans_json, dict):
             tc: dict[str, int] = {}
-            for tv in ans_json["claim_tiers"].values():
-                k_t = str(tv).strip()
-                if k_t:
-                    tc[k_t] = tc.get(k_t, 0) + 1
+            if isinstance(ans_json.get("claim_tiers"), dict):
+                for tv in ans_json["claim_tiers"].values():
+                    k_t = str(tv).strip()
+                    if k_t:
+                        tc[k_t] = tc.get(k_t, 0) + 1
+            elif isinstance(ans_json.get("claims"), dict):
+                for cv in ans_json["claims"].values():
+                    if isinstance(cv, dict) and cv.get("tier"):
+                        k_t = str(cv["tier"]).strip()
+                        if k_t:
+                            tc[k_t] = tc.get(k_t, 0) + 1
             if tc:
                 tier_counts = tc
 

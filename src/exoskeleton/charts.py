@@ -135,15 +135,18 @@ def plot_study_scorecard(
                 if w is None:
                     bar_cols.append("#dddddd")
                 elif naive_benchmark_wape is None:
-                    bar_cols.append("#2166ac")
+                    bar_cols.append("#2b8cbe")
                 elif w <= naive_benchmark_wape:
-                    bar_cols.append("#1b7837")
+                    bar_cols.append("#2b8cbe")
                 else:
-                    bar_cols.append("#d95f02")
+                    bar_cols.append("#8c2d04")
 
-            ax2.barh(y_pos, bar_vals, color=bar_cols, height=0.62)
+            ax2.barh(y_pos, bar_vals, color=bar_cols, height=0.62, zorder=2)
             max_x = max(bar_vals + [20.0])
             if naive_benchmark_wape is not None:
+                from matplotlib.patches import Patch
+                from matplotlib.lines import Line2D
+
                 bm_pct = naive_benchmark_wape * 100.0
                 max_x = max(max_x, bm_pct)
                 ax2.axvline(
@@ -151,13 +154,34 @@ def plot_study_scorecard(
                     color="#b2182b",
                     linestyle="--",
                     linewidth=1.4,
-                    label=f"Benchmark ({bm_pct:.1f}%)",
+                    zorder=3,
                 )
-                ax2.legend(loc="upper center", bbox_to_anchor=(0.5, -0.14), frameon=False, fontsize=8.5)
+                r_handles = [
+                    Patch(facecolor="#2b8cbe", label=f"≤ {bm_pct:.1f}%"),
+                    Patch(facecolor="#8c2d04", label=f"> {bm_pct:.1f}%"),
+                    Line2D([0], [0], color="#b2182b", linestyle="--", linewidth=1.4, label=f"Benchmark ({bm_pct:.1f}%)"),
+                ]
+                ax2.legend(
+                    handles=r_handles,
+                    loc="upper center",
+                    bbox_to_anchor=(0.5, -0.14),
+                    ncol=3,
+                    frameon=False,
+                    fontsize=8.0,
+                )
 
             for i, (w, bv) in enumerate(zip(wapes, bar_vals)):
                 lbl = f"{bv:.1f}%" if w is not None else "n/a"
-                ax2.text(bv + max_x * 0.02, i, lbl, va="center", fontsize=8.5, color="#333333")
+                ax2.text(
+                    bv + max_x * 0.02,
+                    i,
+                    lbl,
+                    va="center",
+                    fontsize=8.3,
+                    color="#222222",
+                    bbox=dict(facecolor="white", edgecolor="none", alpha=0.9, pad=1.0),
+                    zorder=5,
+                )
 
             ax2.set_yticks(y_pos)
             ax2.set_yticklabels([""] * len(study_ids))
@@ -219,16 +243,43 @@ def plot_interval_comparison(
                 if tier_key in TIER_COLORS and tier_key not in seen_tiers:
                     seen_tiers.append(tier_key)
 
-                ax.plot([lo, hi], [i, i], color=color, linewidth=2.4, solid_capstyle="round")
+                ax.plot([lo, hi], [i, i], color=color, linewidth=2.4, solid_capstyle="round", zorder=3)
                 ax.scatter([pt], [i], color=color, s=55, zorder=4)
                 note = it.get("annotation")
                 if note:
-                    ax.text(hi, i, f"  {note}", va="center", fontsize=8.5, color="#333333")
+                    ax.text(
+                        hi * (1.14 if log_scale else 1.0) + (0.0 if log_scale else 0.0),
+                        i,
+                        f"  {note}" if not log_scale else str(note),
+                        va="center",
+                        fontsize=8.3,
+                        color="#222222",
+                        bbox=dict(facecolor="white", edgecolor="none", alpha=0.92, pad=1.2),
+                        zorder=5,
+                    )
 
-            for val, tlabel in thresholds:
+            sorted_thresh = sorted(thresholds, key=lambda x: x[0])
+            for t_idx, (val, tlabel) in enumerate(sorted_thresh):
                 all_vals.append(val)
-                ax.axvline(val, color="#666666", linestyle="--", linewidth=1.2, alpha=0.8)
-                ax.text(val, -0.55, tlabel, ha="center", va="bottom", fontsize=8.5, color="#444444")
+                ax.axvline(val, color="#666666", linestyle="--", linewidth=1.2, alpha=0.75, zorder=1)
+                if len(sorted_thresh) >= 2:
+                    ha = "right" if t_idx == 0 else "left"
+                    x_pos = val * 0.90 if (log_scale and t_idx == 0) else (val * 1.12 if log_scale else val)
+                else:
+                    ha = "center"
+                    x_pos = val
+                ax.text(
+                    x_pos,
+                    -0.58,
+                    tlabel,
+                    ha=ha,
+                    va="bottom",
+                    fontsize=8.3,
+                    fontweight="bold",
+                    color="#444444",
+                    bbox=dict(facecolor="white", edgecolor="none", alpha=0.88, pad=0.8),
+                    zorder=6,
+                )
 
             min_v, max_v = min(all_vals), max(all_vals)
             if log_scale:
@@ -236,7 +287,7 @@ def plot_interval_comparison(
                 ax.xaxis.set_major_formatter(
                     FuncFormatter(lambda x, _: f"{x:,.0f}" if x >= 1 else f"{x:g}")
                 )
-                ax.set_xlim(min_v * 0.65, max_v * 4.8)
+                ax.set_xlim(min_v * 0.65, max_v * 11.5)
             else:
                 span = max(1e-9, max_v - min_v)
                 ax.set_xlim(min_v - 0.08 * span, max_v + 0.35 * span)

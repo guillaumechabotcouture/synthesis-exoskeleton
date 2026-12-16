@@ -201,7 +201,7 @@ def _format_parameter_health(
     elif ph.get("engine_has_burnin_or_equilibrium"):
         parts.append("Burn-in: code-only")
     elif ph.get("calibration_exists"):
-        parts.append("Burn-in: none")
+        parts.append("Burn-in check: unlogged")
 
     flags = ph.get("prior_posterior_tension_flags") or []
     if flags:
@@ -221,8 +221,12 @@ def _format_parameter_health(
         parts.append("Stage1: yes")
 
     if include_convergence:
-        rhat = ph.get("rhat_max")
-        ess = ph.get("ess_min")
+        rhat = (aud or {}).get("posterior_rhat")
+        if rhat is None:
+            rhat = ph.get("rhat_max")
+        ess = (aud or {}).get("posterior_ess")
+        if ess is None:
+            ess = ph.get("ess_min")
         conv_bits = []
         if rhat is not None:
             conv_bits.append(f"R-hat {float(rhat):.3f}")
@@ -609,9 +613,15 @@ def _render_evidence_packet(
 
     human_crits = [c for c in critiques if classify_author_type(c) == "human"]
     ai_crits = [c for c in critiques if classify_author_type(c) != "human"]
-    human_notes = [n for n in linked_notes if classify_author_type(n) == "human"]
+    human_review_notes = [
+        n
+        for n in linked_notes
+        if classify_author_type(n) == "human"
+        and str(n.get("kind") or "").strip().lower() not in ("question", "follow_up", "followup", "data_need")
+    ]
+    human_review_note_ids = {id(n) for n in human_review_notes}
 
-    if human_crits or human_notes:
+    if human_crits or human_review_notes:
         lines += ["## Human Expert Review", ""]
         if human_crits:
             lines += _render_critique_bullets(
@@ -621,10 +631,10 @@ def _render_evidence_packet(
                 open_heading="### Open / Dissenting / Evidence-Limited Human Critiques",
                 resolved_heading="### Resolved Human Critiques",
             )
-        if human_notes:
+        if human_review_notes:
             if human_crits:
                 lines += ["### Human Review Notes", ""]
-            lines += _render_note_bullets(human_notes)
+            lines += _render_note_bullets(human_review_notes)
             lines.append("")
 
     lines += ["## Automated & Multi-Model Critique Trail", ""]
@@ -647,9 +657,12 @@ def _render_evidence_packet(
             lines.append(f'- **`{hit.get("doc_id")}`**{score_txt}: "{snippet}..."')
         lines.append("")
 
+    remaining_notes = [n for n in linked_notes if id(n) not in human_review_note_ids]
     lines += ["## Open Questions & Follow-Up Notes", ""]
-    if linked_notes:
-        lines += _render_note_bullets(linked_notes)
+    if remaining_notes:
+        lines += _render_note_bullets(remaining_notes)
+    elif human_review_notes:
+        lines.append("- *(Human review notes for this claim are shown under `Human Expert Review` above.)*")
     else:
         lines.append("- *(Add working-group questions, new field data, or rerun requests in `notes.yaml`.)*")
     lines.append("")
