@@ -477,6 +477,15 @@ def _render_master_brief(
         lines += ["## Executive Summary", "", str(narrative["executive_summary"]).strip(), ""]
         _emit_anchor("after_executive_summary")
 
+    # 1b. Optional Research Context & Core Questions That Prompted This Work
+    if narrative.get("context_and_questions"):
+        ctx_title = narrative.get(
+            "context_and_questions_title",
+            "Why We Did This Work: Literature Impasse & Core Questions",
+        )
+        lines += [f"## {ctx_title}", "", str(narrative["context_and_questions"]).strip(), ""]
+        _emit_anchor("after_context_and_questions")
+
     # 2. Decision Action Playbook (Immediate "what to do" right up front)
     playbook = narrative.get("decision_playbook")
     if playbook:
@@ -488,6 +497,51 @@ def _render_master_brief(
             if pb_tbl:
                 lines += pb_tbl + [""]
         _emit_anchor("after_playbook")
+
+    # 2b. Optional Upfront "What Is Genuinely New From Our Work (Not Known Before)"
+    new_disc = narrative.get("new_discoveries_created")
+    if new_disc:
+        nd_title = narrative.get(
+            "new_discoveries_title",
+            "What Is Genuinely New From Our Work (Not Known Before)",
+        )
+        lines += [f"## {nd_title}", ""]
+        if isinstance(new_disc, str):
+            lines += [new_disc.strip(), ""]
+        else:
+            nd_tbl = _render_evidence_table(new_disc)
+            if nd_tbl:
+                lines += nd_tbl + [""]
+        pre_existing = narrative.get("pre_existing_confirmed")
+        if pre_existing:
+            lines += ["### Pre-Existing Knowledge Confirmed (Not Claimed as New)", ""]
+            if isinstance(pre_existing, str):
+                lines += [pre_existing.strip(), ""]
+            elif isinstance(pre_existing, list):
+                for item in pre_existing:
+                    lines.append(f"- {item}")
+                lines.append("")
+        _emit_anchor("after_new_discoveries")
+
+    # 2c. Optional Upfront "What Emerged Only by Looking Across Studies"
+    cross_syn = narrative.get("cross_study_synthesis")
+    if cross_syn:
+        cs_title = narrative.get(
+            "cross_study_synthesis_title",
+            "What We Found Only by Looking Across Studies",
+        )
+        lines += [f"## {cs_title}", ""]
+        if isinstance(cross_syn, str):
+            lines += [cross_syn.strip(), ""]
+        elif isinstance(cross_syn, list) and cross_syn and isinstance(cross_syn[0], dict):
+            cs_tbl = _render_evidence_table(cross_syn)
+            if cs_tbl:
+                lines += cs_tbl + [""]
+        elif isinstance(cross_syn, list):
+            for item in cross_syn:
+                lines.append(f"- {item}")
+            lines.append("")
+        _emit_anchor("after_cross_study_synthesis")
 
     # 3. What Changed Since Previous Version — And Why (For returning readers)
     changes_prev = narrative.get("changes_since_previous")
@@ -657,7 +711,7 @@ def _render_master_brief(
     lines.append("")
 
     pre_existing = narrative.get("pre_existing_confirmed")
-    if pre_existing:
+    if pre_existing and not narrative.get("new_discoveries_created"):
         lines += ["### Pre-Existing Knowledge Confirmed (Not Claimed as New)", ""]
         if isinstance(pre_existing, str):
             lines += [pre_existing.strip(), ""]

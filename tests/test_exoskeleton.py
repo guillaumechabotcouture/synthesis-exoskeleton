@@ -515,6 +515,11 @@ def test_publish_reader_brief_pseudo_bayesian_clean_zip_and_docx_dollars(tmp_pat
             {
                 "title": "Synthetic Portfolio Working Group Brief",
                 "executive_summary": "Spend $133M/yr while saving $68.1M; check ZZZZ acronym detection (ZZZZ).",
+                "context_and_questions": "Prior literature lacked paired multi-model tests.",
+                "new_discoveries_created": [
+                    {"Discovery": "Direct anchor", "How Achieved": "Survey A", "Why It Matters": "Guides budget"},
+                ],
+                "cross_study_synthesis": ["Across studies, cash caps bound scale-up."],
                 "changes_since_previous": [
                     {"Topic": "Anchor A", "Previous": "Unmeasured", "Now": "10.0", "Why": "Survey A landed"},
                 ],
@@ -547,6 +552,9 @@ def test_publish_reader_brief_pseudo_bayesian_clean_zip_and_docx_dollars(tmp_pat
 
     brief = Path(summary["brief_md"]).read_text(encoding="utf-8")
     assert "Decision Action Playbook" in brief
+    assert "Why We Did This Work" in brief
+    assert "What Is Genuinely New From Our Work" in brief
+    assert "What We Found Only by Looking Across Studies" in brief
     assert "How to Read Certainty" in brief
     assert "Pre-Existing Knowledge Confirmed" in brief
     assert "What Would Reopen It" in brief
