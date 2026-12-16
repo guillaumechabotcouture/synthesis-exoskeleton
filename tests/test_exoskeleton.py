@@ -19,9 +19,11 @@ from exoskeleton.publish import publish_release
 from exoskeleton.rag import HybridRAG, normalize_ligatures
 from exoskeleton.review import (
     CriticSpec,
+    _build_cli_command,
     extract_findings,
     format_review_digest,
     merge_critiques_yaml,
+    merge_notes_yaml,
     parse_codex_jsonl,
     run_blind_review_panel,
 )
@@ -375,6 +377,65 @@ def test_review_strict_json_severity_normalization_and_merge(tmp_path: Path) -> 
     # _parse_critic_specs preserves colons inside model names
     specs = _parse_critic_specs(["codex:quantitative_auditor:provider:model-v2"])
     assert specs[0].model == "provider:model-v2"
+
+
+def test_review_web_flags_logic_links_and_gaps_to_notes(tmp_path: Path) -> None:
+    # Closed vs web-enabled CLI command construction
+    c_closed = _build_cli_command(CriticSpec(name="c1", provider="claude", role="logic_auditor", allow_web=False))
+    c_web = _build_cli_command(CriticSpec(name="c2", provider="claude", role="literature_scout", allow_web=True))
+    assert "WebSearch" in " ".join(c_closed) and "WebSearch" not in " ".join(c_web)
+
+    x_closed = _build_cli_command(CriticSpec(name="x1", provider="codex", role="logic_auditor", allow_web=False))
+    x_web = _build_cli_command(CriticSpec(name="x2", provider="codex", role="literature_scout", allow_web=True))
+    assert "--search" not in x_closed
+    assert x_web[:3] == ["codex", "--search", "exec"]
+
+    def mock_logic(prompt: str, spec: CriticSpec) -> str:
+        assert "derivation_chain" in prompt and "CLOSED-CONTEXT" in prompt
+        return (
+            '```json\n'
+            '{"findings": [{"severity": "non_pivotal", "targets": ["C1"], "link_ref": "C1:step-2", '
+            '"summary": "Step 2 extrapolates regional anchor to national scope.", '
+            '"evidence_basis": "F1 scope note", "suggested_fix": "Qualify scope."}], '
+            '"gaps_and_questions": [{"targets": ["C1"], "kind": "untested_mechanism", '
+            '"question": "Does Intervention X hold under seasonal demand spikes?", '
+            '"why_it_matters": "Could shift regional allocation.", '
+            '"suggested_action": "Run seasonal sensitivity sweep."}]}\n```'
+        )
+
+    def mock_scout(prompt: str, spec: CriticSpec) -> str:
+        assert "WEB / LITERATURE ACCESS IS ENABLED" in prompt
+        return (
+            '```json\n'
+            '{"findings": [], "gaps_and_questions": [{"targets": ["general"], "kind": "data_need", '
+            '"question": "Are 2025 regional audit surveys published yet?", '
+            '"why_it_matters": "Updates anchor F1.", "suggested_action": "Check registry."}]}\n```'
+        )
+
+    res = run_blind_review_panel(
+        draft_text="Synthetic draft.",
+        context_text="Synthetic claims.yaml.",
+        critics=[
+            CriticSpec(name="codex-logic", provider="codex", role="logic_auditor", allow_web=False),
+            CriticSpec(name="claude-scout", provider="claude", role="literature_scout", allow_web=True),
+        ],
+        runner_overrides={"codex-logic": mock_logic, "claude-scout": mock_scout},
+    )
+    assert all(r.ok for r in res)
+    assert res[0].findings[0]["link_ref"] == "C1:step-2"
+    assert len(res[0].gaps_and_questions) == 1
+    assert len(res[1].gaps_and_questions) == 1
+
+    notes_yaml = tmp_path / "notes.yaml"
+    m1 = merge_notes_yaml(notes_yaml, res)
+    assert m1 == {"added": 2, "total": 2}
+    # Idempotent re-merge
+    assert merge_notes_yaml(notes_yaml, res) == {"added": 0, "total": 2}
+
+    digest = format_review_digest(res)
+    assert "link `C1:step-2`" in digest
+    assert "Gaps, Blind Spots & Open Questions" in digest
+    assert "UNTESTED_MECHANISM" in digest
 
 
 def test_publish_reader_brief_pseudo_bayesian_clean_zip_and_docx_dollars(tmp_path: Path) -> None:

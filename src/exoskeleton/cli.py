@@ -17,6 +17,7 @@ from exoskeleton.review import (
     CriticSpec,
     format_review_digest,
     merge_critiques_yaml,
+    merge_notes_yaml,
     run_blind_review_panel,
 )
 
@@ -28,10 +29,10 @@ def _write_text_creating_parents(path: Path | str, content: str) -> Path:
     return p
 
 
-def _parse_critic_specs(raw_specs: list[str]) -> list[CriticSpec]:
+def _parse_critic_specs(raw_specs: list[str], *, allow_web: bool = False, start_idx: int = 1) -> list[CriticSpec]:
     """Parse `provider:role` or `provider:role:model` strings (model may contain `:`)."""
     out: list[CriticSpec] = []
-    for idx, token in enumerate(raw_specs, start=1):
+    for idx, token in enumerate(raw_specs, start=start_idx):
         parts = [p.strip() for p in token.split(":", 2)]
         provider = parts[0]
         if not provider:
@@ -44,6 +45,7 @@ def _parse_critic_specs(raw_specs: list[str]) -> list[CriticSpec]:
                 provider=provider,
                 role=role,
                 model=model,
+                allow_web=allow_web,
             )
         )
     return out
@@ -86,8 +88,11 @@ def main(argv: list[str] | None = None) -> int:
     p_rev = sub.add_parser("review", help="Run independent fresh-context multi-LLM critics on a draft.")
     p_rev.add_argument("draft_path", help="Path to draft Markdown document to critique.")
     p_rev.add_argument("--context", nargs="*", default=[], help="Optional grounded context files.")
-    p_rev.add_argument("--critics", nargs="+", required=True, help="Specs as provider:role[:model].")
-    p_rev.add_argument("--critiques-yaml", help="Optional local critiques.yaml to ratchet-append into.")
+    p_rev.add_argument("--critics", nargs="*", default=[], help="Closed-context specs as provider:role[:model].")
+    p_rev.add_argument("--web-critics", nargs="*", default=[], help="Web-enabled specs as provider:role[:model].")
+    p_rev.add_argument("--allow-web", action="store_true", help="Also enable web search for --critics.")
+    p_rev.add_argument("--critiques-yaml", help="Optional local critiques.yaml to ratchet-append findings into.")
+    p_rev.add_argument("--notes-yaml", help="Optional local notes.yaml to ratchet-append gaps & questions into.")
     p_rev.add_argument("--digest-out", help="Optional path to write Markdown review digest.")
 
     p_ch = sub.add_parser("charts", help="Render 300-DPI synthesis figures from audited JSON/YAML.")
@@ -169,17 +174,23 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "review":
+        if not args.critics and not args.web_critics:
+            parser.error("review requires at least one entry in --critics or --web-critics")
         draft_text = Path(args.draft_path).read_text(encoding="utf-8")
         ctx_parts = [
             f"--- {Path(cp).name} ---\n{Path(cp).read_text(encoding='utf-8')}" for cp in args.context
         ]
         context_text = "\n\n".join(ctx_parts) if ctx_parts else "(no extra context files supplied)"
-        specs = _parse_critic_specs(args.critics)
+        specs = _parse_critic_specs(args.critics, allow_web=bool(args.allow_web), start_idx=1)
+        specs += _parse_critic_specs(args.web_critics, allow_web=True, start_idx=len(specs) + 1)
         results = run_blind_review_panel(draft_text, context_text, specs)
         digest = format_review_digest(results)
         if args.critiques_yaml:
             merge_stats = merge_critiques_yaml(args.critiques_yaml, results)
             print(f"[exoskeleton review] Merged critiques: {merge_stats}", file=sys.stderr)
+        if args.notes_yaml:
+            note_stats = merge_notes_yaml(args.notes_yaml, results)
+            print(f"[exoskeleton review] Merged gaps/questions: {note_stats}", file=sys.stderr)
         if args.digest_out:
             _write_text_creating_parents(args.digest_out, digest)
             print(f"[exoskeleton review] Wrote digest to {args.digest_out}", file=sys.stderr)

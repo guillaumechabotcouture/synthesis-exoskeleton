@@ -341,8 +341,9 @@ def _render_evidence_packet(
     if open_crits:
         lines.append("### Open / Dissenting / Evidence-Limited Critiques")
         for cr in open_crits:
+            link_tag = f" · `{cr['link_ref']}`" if cr.get("link_ref") else ""
             lines.append(
-                f"- **[{str(cr.get('severity', '')).upper()} · {cr.get('status')}] `{cr['critique_id']}`** "
+                f"- **[{str(cr.get('severity', '')).upper()} · {cr.get('status')}{link_tag}] `{cr['critique_id']}`** "
                 f"(*{cr.get('author', 'critic')}*): {cr.get('summary', '')}"
             )
             if cr.get("evidence_basis"):
@@ -377,8 +378,13 @@ def _render_evidence_packet(
         for note in linked_notes:
             author = note.get("author") or "reviewer"
             when = f", {note['date']}" if note.get("date") else ""
+            kind_tag = f"[{str(note['kind']).upper()}] " if note.get("kind") else ""
             text = note.get("text") or note.get("note") or note.get("summary") or ""
-            lines.append(f"- **`{note['note_id']}`** (*{author}{when}*): {text}")
+            lines.append(f"- **{kind_tag}`{note['note_id']}`** (*{author}{when}*): {text}")
+            if note.get("why_it_matters"):
+                lines.append(f"  - *Why it matters:* {note['why_it_matters']}")
+            if note.get("suggested_action"):
+                lines.append(f"  - *Suggested action:* {note['suggested_action']}")
     else:
         lines.append("- *(Add working-group questions, new field data, or rerun requests in `notes.yaml`.)*")
     lines.append("")
@@ -622,6 +628,8 @@ def _render_master_brief(
         ]
         for cr in sorted(open_all, key=lambda x: str(x.get("critique_id", ""))):
             tgs = ", ".join(cr.get("targets", [])) or "general"
+            if cr.get("link_ref"):
+                tgs += f" ({cr['link_ref']})"
             lines.append(
                 f"| `{_md_cell(cr['critique_id'])}` | {_md_cell(cr.get('status', 'open'))} | "
                 f"{_md_cell(cr.get('author', ''))} | {_md_cell(cr.get('severity', ''))} | "

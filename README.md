@@ -26,11 +26,13 @@ exoskeleton audit /path/to/project/studies.yaml -o /path/to/derived/studies_audi
 exoskeleton rag-index /path/to/rag_index /path/to/local_papers
 exoskeleton rag-query /path/to/rag_index "intervention cost effectiveness" -k 5
 
-# 3. Run independent fresh-context multi-LLM critics and ratchet findings into critiques.yaml
+# 3. Run independent fresh-context multi-LLM critics (closed-context logic/math + opt-in web literature scout)
 exoskeleton review /path/to/draft.md \
-  --context /path/to/derived/studies_audit.json /path/to/ledger/claims.yaml \
-  --critics claude:evidence_skeptic codex:quantitative_auditor gemini:contrarian \
+  --context /path/to/derived/studies_audit.json /path/to/ledger/claims.yaml /path/to/ledger/facts.yaml \
+  --critics codex:logic_auditor claude:quantitative_auditor:claude-sonnet-4-5 \
+  --web-critics codex:literature_scout \
   --critiques-yaml /path/to/ledger/critiques.yaml \
+  --notes-yaml /path/to/ledger/notes.yaml \
   --digest-out /path/to/derived/REVIEW_DIGEST.md
 
 # 4. Generate 300-DPI synthesis figures + Human-Reader Brief (MD + DOCX + ZIP) + Diff

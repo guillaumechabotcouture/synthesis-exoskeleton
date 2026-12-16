@@ -3,9 +3,14 @@
 Invariants enforced:
   - True blind isolation: CLI critics execute inside a fresh empty temporary `cwd`
     with `CLAUDECODE` stripped and `~/.local/bin:/opt/homebrew/bin` on PATH.
-  - Strict response parsing: truncated/malformed/prose-only outputs return `ok=False`
-    (never masquerading as `0 findings / clean bill of health`).
-  - Stable, target-aware critique IDs + atomic ratchet merge preserving existing keys.
+  - Explicit evidence access control: closed-context by default (`allow_web=False`);
+    opt-in live web search (`allow_web=True`) for literature scouts requiring verbatim
+    URLs, DOIs, or PMIDs.
+  - Logical-link auditing (`logic_auditor` + `link_ref`) alongside whole-draft review,
+    plus a dedicated `gaps_and_questions` channel that feeds `notes.yaml` without
+    falsely triggering defect gates.
+  - Strict response parsing: truncated/malformed/prose-only outputs return `ok=False`.
+  - Stable, target-aware IDs + atomic ratchet merge preserving existing YAML keys.
 """
 
 from __future__ import annotations
@@ -38,7 +43,25 @@ ROLE_PROMPTS: dict[str, str] = {
         "transportability failures across settings, internal contradictions between "
         "sections or studies, and claims whose confidence exceeds the evidence."
     ),
+    "logic_auditor": (
+        "Act as a formal logical-link auditor. Inspect EVERY claim's `derivation_chain` "
+        "(step-1 -> step-2 -> step-3) and every `fact/study -> claim` link in the provided "
+        "context. For each link, check for: (a) non-sequiturs where the conclusion outruns "
+        "the premise, (b) hidden assumptions or unverified causal leaps, (c) scope or setting "
+        "extrapolation jumps, (d) cited facts/studies that do not actually back the step, and "
+        "(e) downstream ripple effects if a fragile link breaks. Always populate `link_ref` "
+        "(e.g., `C03:step-3` or `F18->C13`) for every finding."
+    ),
+    "literature_scout": (
+        "Act as an independent literature & real-world evidence scout. Check the draft's "
+        "claims against recent peer-reviewed trials, surveillance reports, and competing "
+        "modeling papers (especially post-2023 work and counter-evidence). For every external "
+        "finding, cite a verifiable URL, DOI, or PMID; never fabricate citations. Also flag "
+        "important missing literature, blind spots, and high-value open research questions."
+    ),
 }
+
+_VALID_QUESTION_KINDS = {"gap", "question", "untested_mechanism", "data_need"}
 
 
 @dataclass(frozen=True)
@@ -50,6 +73,7 @@ class CriticSpec:
     role: str = "contrarian"
     model: str | None = None
     instructions: str | None = None
+    allow_web: bool = False
     timeout_s: int = 360
 
 
@@ -61,6 +85,7 @@ class CriticResult:
     ok: bool
     raw_text: str
     findings: list[dict[str, Any]] = field(default_factory=list)
+    gaps_and_questions: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
 
 
@@ -69,29 +94,53 @@ def build_critic_prompt(
     context_text: str,
     critic: CriticSpec,
 ) -> str:
-    """Build an isolated, self-contained critique prompt."""
+    """Build an isolated, self-contained critique prompt (with optional web & link guidance)."""
     role_guidance = critic.instructions or ROLE_PROMPTS.get(
         critic.role,
         f"Act as an independent scientific reviewer focusing on: {critic.role}.",
     )
+    if critic.allow_web:
+        web_guidance = (
+            "WEB / LITERATURE ACCESS IS ENABLED for this review. Actively search recent "
+            "literature, trials, and surveillance reports to check claims and find missing "
+            "counter-evidence. Every external source you invoke MUST include a verbatim URL, "
+            "DOI, or PMID in `evidence_basis`; clearly mark anything unverified."
+        )
+    else:
+        web_guidance = (
+            "CLOSED-CONTEXT MODE: Audit strictly against the GROUNDED CONTEXT and DRAFT "
+            "below (do not fabricate external citations)."
+        )
+
     return (
         f"You are an independent scientific reviewer ({critic.name}, role: {critic.role}).\n"
-        f"{role_guidance}\n\n"
+        f"{role_guidance}\n"
+        f"{web_guidance}\n\n"
         "Review the DRAFT below against the GROUNDED CONTEXT. Do not assume the draft is right. "
-        "Be concise, concrete, and cite exact numbers or IDs where relevant.\n\n"
+        "Be concise, concrete, and cite exact numbers, logical steps (`link_ref`), or IDs.\n\n"
         "Return ONLY a JSON object inside a ```json fenced block with schema:\n"
         "{\n"
         '  "findings": [\n'
         "    {\n"
         '      "severity": "pivotal" | "non_pivotal",\n'
         '      "targets": ["<claim_id_or_study_id_or_fact_id_or_general>"],\n'
-        '      "summary": "<one-sentence concrete defect, omission, or contradiction>",\n'
-        '      "evidence_basis": "<exact data/table/study/citation backing this critique>",\n'
-        '      "suggested_fix": "<what should change or be downgraded>"\n'
+        '      "link_ref": "<optional specific derivation step or edge, e.g. C03:step-3 or F18->C13>",\n'
+        '      "summary": "<one-sentence concrete defect, logical leap, omission, or counter-evidence>",\n'
+        '      "evidence_basis": "<exact data/table/study/URL/DOI/PMID backing this critique>",\n'
+        '      "suggested_fix": "<what should change, qualify, or downgrade>"\n'
+        "    }\n"
+        "  ],\n"
+        '  "gaps_and_questions": [\n'
+        "    {\n"
+        '      "targets": ["<claim_id_or_general>"],\n'
+        '      "kind": "gap" | "question" | "untested_mechanism" | "data_need",\n'
+        '      "question": "<high-value open question, blind spot, or missing test/data>",\n'
+        '      "why_it_matters": "<how answering this could change a decision or credence>",\n'
+        '      "suggested_action": "<concrete study, data lookup, or modeling check>"\n'
         "    }\n"
         "  ]\n"
         "}\n"
-        'If there are no substantive issues, return `{"findings": []}`.\n\n'
+        'If there are no issues in a list, return an empty array `[]`.\n\n'
         "=== GROUNDED CONTEXT ===\n"
         f"{context_text}\n\n"
         "=== DRAFT TO CRITIQUE ===\n"
@@ -125,14 +174,11 @@ def parse_codex_jsonl(stdout: str) -> tuple[str, str | None]:
     return "", fail_err or "codex JSONL contained no agent_message output"
 
 
-def extract_findings(raw_text: str) -> tuple[list[dict[str, Any]] | None, str | None]:
-    """Strictly parse `{"findings": [...]}` from fenced JSON or raw JSON.
-
-    Returns `(findings, None)` only when a valid envelope is present; otherwise
-    returns `(None, error_reason)` so truncated/garbled output NEVER looks clean.
-    """
+def extract_review_payload(
+    raw_text: str,
+) -> tuple[list[dict[str, Any]] | None, list[dict[str, Any]], str | None]:
+    """Strictly parse `{"findings": [...], "gaps_and_questions": [...]}` from critic output."""
     candidates: list[str] = []
-    # Prefer the LAST fenced json block (avoids earlier quoted snippets shadowing output)
     fenced = list(re.finditer(r"```(?:json)?\s*\n(.*?)```", raw_text, re.DOTALL | re.IGNORECASE))
     for match in reversed(fenced):
         candidates.append(match.group(1).strip())
@@ -149,11 +195,24 @@ def extract_findings(raw_text: str) -> tuple[list[dict[str, Any]] | None, str | 
             continue
         if isinstance(parsed, dict) and isinstance(parsed.get("findings"), list):
             items = parsed["findings"]
-            if all(isinstance(x, dict) for x in items):
-                return items, None
-            return None, "malformed findings list (non-object element)"
+            if not all(isinstance(x, dict) for x in items):
+                return None, [], "malformed findings list (non-object element)"
+            raw_gaps = parsed.get("gaps_and_questions")
+            if raw_gaps is None:
+                gaps: list[dict[str, Any]] = []
+            elif isinstance(raw_gaps, list) and all(isinstance(x, dict) for x in raw_gaps):
+                gaps = raw_gaps
+            else:
+                return None, [], "malformed gaps_and_questions list (expected list of objects)"
+            return items, gaps, None
 
-    return None, "no valid JSON `{\"findings\": [...]}` envelope found (truncated or non-JSON output)"
+    return None, [], "no valid JSON `{\"findings\": [...]}` envelope found (truncated or non-JSON output)"
+
+
+def extract_findings(raw_text: str) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Backwards-compatible strict findings extractor."""
+    findings, _, err = extract_review_payload(raw_text)
+    return findings, err
 
 
 def _normalize_severity(raw: Any) -> str:
@@ -163,6 +222,14 @@ def _normalize_severity(raw: Any) -> str:
     if s in ("pivotal", "critical", "high", "pivotal_direction", "pivotal_magnitude"):
         return "pivotal"
     raise ValueError(f"Unrecognized critique severity: {raw!r}")
+
+
+def _normalize_targets(raw_targets: Any) -> list[str]:
+    if raw_targets is None:
+        return ["general"]
+    if isinstance(raw_targets, str):
+        return [raw_targets.strip()] if raw_targets.strip() else ["general"]
+    return [str(t).strip() for t in raw_targets if t is not None and str(t).strip()] or ["general"]
 
 
 def _build_clean_env() -> dict[str, str]:
@@ -177,6 +244,59 @@ def _build_clean_env() -> dict[str, str]:
     prefix = ":".join(b for b in extra_bins if b not in existing.split(":"))
     env["PATH"] = f"{prefix}:{existing}" if prefix else existing
     return env
+
+
+def _build_cli_command(critic: CriticSpec) -> list[str]:
+    """Construct exact CLI argv for claude, codex, or gemini respecting `allow_web`."""
+    provider = critic.provider.lower()
+    if provider == "claude":
+        disallowed = (
+            "Write,Edit,Bash,Read,Glob,Grep"
+            if critic.allow_web
+            else "Write,Edit,Bash,WebFetch,WebSearch,Read,Glob,Grep"
+        )
+        cmd = [
+            "claude",
+            "--print",
+            "--permission-mode=bypassPermissions",
+            f"--disallowedTools={disallowed}",
+        ]
+        if critic.model:
+            cmd += ["--model", critic.model]
+        return cmd
+
+    if provider == "codex":
+        cmd = ["codex"]
+        if critic.allow_web:
+            cmd.append("--search")
+        cmd += [
+            "exec",
+            "--sandbox",
+            "read-only",
+            "--ephemeral",
+            "--skip-git-repo-check",
+            "--json",
+        ]
+        if critic.model:
+            cmd += ["--model", critic.model]
+        cmd.append("-")
+        return cmd
+
+    if provider == "gemini":
+        cmd = [
+            "gemini",
+            "--approval-mode",
+            "plan",
+            "--skip-trust",
+            "-o",
+            "text",
+        ]
+        if critic.model:
+            cmd += ["-m", critic.model]
+        cmd += ["-p", "Follow the review instructions provided via stdin."]
+        return cmd
+
+    raise ValueError(f"Unsupported CLI provider: '{critic.provider}'")
 
 
 def _run_cli_subprocess(
@@ -204,49 +324,15 @@ def _run_cli_subprocess(
 def _invoke_provider(prompt: str, critic: CriticSpec) -> str:
     provider = critic.provider.lower()
 
-    if provider == "claude":
-        cmd = [
-            "claude",
-            "--print",
-            "--permission-mode=bypassPermissions",
-            "--disallowedTools=Write,Edit,Bash,WebFetch,WebSearch,Read,Glob,Grep",
-        ]
-        if critic.model:
-            cmd += ["--model", critic.model]
-        return _run_cli_subprocess(cmd, prompt, critic.timeout_s)
+    if provider in ("claude", "gemini"):
+        return _run_cli_subprocess(_build_cli_command(critic), prompt, critic.timeout_s)
 
     if provider == "codex":
-        cmd = [
-            "codex",
-            "exec",
-            "--sandbox",
-            "read-only",
-            "--ephemeral",
-            "--skip-git-repo-check",
-            "--json",
-        ]
-        if critic.model:
-            cmd += ["--model", critic.model]
-        cmd.append("-")
-        raw = _run_cli_subprocess(cmd, prompt, critic.timeout_s)
+        raw = _run_cli_subprocess(_build_cli_command(critic), prompt, critic.timeout_s)
         text, err = parse_codex_jsonl(raw)
         if err:
             raise RuntimeError(err)
         return text
-
-    if provider == "gemini":
-        cmd = [
-            "gemini",
-            "--approval-mode",
-            "plan",
-            "--skip-trust",
-            "-o",
-            "text",
-        ]
-        if critic.model:
-            cmd += ["-m", critic.model]
-        cmd += ["-p", "Follow the review instructions provided via stdin."]
-        return _run_cli_subprocess(cmd, prompt, critic.timeout_s)
 
     if provider == "openai_api":
         from openai import OpenAI  # type: ignore
@@ -301,7 +387,7 @@ def run_blind_review_panel(
         try:
             fn = overrides.get(spec.name) or overrides.get(spec.provider)
             raw = fn(prompt, spec) if fn is not None else _invoke_provider(prompt, spec)
-            findings, parse_err = extract_findings(raw)
+            findings, raw_gaps, parse_err = extract_review_payload(raw)
             if parse_err is not None or findings is None:
                 return CriticResult(critic=spec, ok=False, raw_text=raw, findings=[], error=parse_err)
 
@@ -317,32 +403,60 @@ def run_blind_review_panel(
                         error=f"finding #{idx + 1} missing non-empty 'summary'",
                     )
                 sev = _normalize_severity(f.get("severity"))
-                raw_targets = f.get("targets")
-                if raw_targets is None:
-                    targets = ["general"]
-                elif isinstance(raw_targets, str):
-                    targets = [raw_targets.strip()] if raw_targets.strip() else ["general"]
-                else:
-                    targets = [str(t).strip() for t in raw_targets if t is not None and str(t).strip()] or ["general"]
-
-                sig_payload = f"{spec.provider}|{spec.role}|{','.join(sorted(targets))}|{summary}"
+                targets = _normalize_targets(f.get("targets"))
+                link_ref = str(f.get("link_ref") or "").strip() or None
+                sig_payload = f"{spec.provider}|{spec.role}|{','.join(sorted(targets))}|{link_ref or ''}|{summary}"
                 sig = hashlib.sha256(sig_payload.encode("utf-8")).hexdigest()[:8]
-                normalized.append(
+                item: dict[str, Any] = {
+                    "critique_id": f"CR-{spec.provider}-{sig}",
+                    "author": spec.name,
+                    "provider": spec.provider,
+                    "model": spec.model,
+                    "role": spec.role,
+                    "web_enabled": spec.allow_web,
+                    "severity": sev,
+                    "status": "open",
+                    "targets": targets,
+                    "summary": summary,
+                    "evidence_basis": str(f.get("evidence_basis") or "").strip(),
+                    "suggested_fix": str(f.get("suggested_fix") or "").strip(),
+                }
+                if link_ref:
+                    item["link_ref"] = link_ref
+                normalized.append(item)
+
+            norm_gaps: list[dict[str, Any]] = []
+            for g in raw_gaps:
+                qtext = str(g.get("question") or g.get("text") or g.get("summary") or "").strip()
+                if not qtext:
+                    continue
+                targets = _normalize_targets(g.get("targets"))
+                raw_kind = str(g.get("kind") or "question").strip().lower().replace("-", "_").replace(" ", "_")
+                kind = raw_kind if raw_kind in _VALID_QUESTION_KINDS else "question"
+                qsig = hashlib.sha256(
+                    f"{spec.provider}|{spec.role}|{','.join(sorted(targets))}|{qtext}".encode("utf-8")
+                ).hexdigest()[:8]
+                norm_gaps.append(
                     {
-                        "critique_id": f"CR-{spec.provider}-{sig}",
+                        "note_id": f"Q-{spec.provider}-{qsig}",
                         "author": spec.name,
                         "provider": spec.provider,
-                        "model": spec.model,
                         "role": spec.role,
-                        "severity": sev,
-                        "status": "open",
+                        "kind": kind,
                         "targets": targets,
-                        "summary": summary,
-                        "evidence_basis": str(f.get("evidence_basis") or "").strip(),
-                        "suggested_fix": str(f.get("suggested_fix") or "").strip(),
+                        "text": qtext,
+                        "why_it_matters": str(g.get("why_it_matters") or "").strip(),
+                        "suggested_action": str(g.get("suggested_action") or "").strip(),
                     }
                 )
-            return CriticResult(critic=spec, ok=True, raw_text=raw, findings=normalized)
+
+            return CriticResult(
+                critic=spec,
+                ok=True,
+                raw_text=raw,
+                findings=normalized,
+                gaps_and_questions=norm_gaps,
+            )
         except Exception as exc:
             return CriticResult(critic=spec, ok=False, raw_text=raw, findings=[], error=str(exc))
 
@@ -358,38 +472,35 @@ def run_blind_review_panel(
     return results
 
 
-def merge_critiques_yaml(
-    critiques_path: Path | str,
-    panel_results: Sequence[CriticResult],
+def _atomic_ratchet_merge(
+    path: Path,
+    section: str,
+    id_field: str,
+    new_items: Sequence[dict[str, Any]],
 ) -> dict[str, int]:
-    """Atomically ratchet-append newly found critiques while preserving unrelated YAML keys."""
-    path = Path(critiques_path)
     doc: dict[str, Any] = {}
     existing: list[dict[str, Any]] = []
     if path.exists():
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             doc = dict(raw)
-            existing = list(raw.get("critiques") or [])
+            existing = list(raw.get(section) or [])
         elif isinstance(raw, list):
             existing = list(raw)
         elif raw is not None:
-            raise ValueError(f"{path}: unexpected YAML structure for critiques file")
+            raise ValueError(f"{path}: unexpected YAML structure for {section} file")
 
-    seen_ids = {str(item.get("critique_id")) for item in existing}
+    seen_ids = {str(item.get(id_field)) for item in existing}
     added = 0
-    for res in panel_results:
-        if not res.ok:
+    for item in new_items:
+        iid = str(item[id_field])
+        if iid in seen_ids:
             continue
-        for finding in res.findings:
-            cid = str(finding["critique_id"])
-            if cid in seen_ids:
-                continue
-            existing.append(finding)
-            seen_ids.add(cid)
-            added += 1
+        existing.append(item)
+        seen_ids.add(iid)
+        added += 1
 
-    doc["critiques"] = existing
+    doc[section] = existing
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     tmp_path.write_text(
@@ -400,28 +511,59 @@ def merge_critiques_yaml(
     return {"added": added, "total": len(existing)}
 
 
+def merge_critiques_yaml(
+    critiques_path: Path | str,
+    panel_results: Sequence[CriticResult],
+) -> dict[str, int]:
+    """Atomically ratchet-append newly found critiques while preserving unrelated YAML keys."""
+    items = [f for res in panel_results if res.ok for f in res.findings]
+    return _atomic_ratchet_merge(Path(critiques_path), "critiques", "critique_id", items)
+
+
+def merge_notes_yaml(
+    notes_path: Path | str,
+    panel_results: Sequence[CriticResult],
+) -> dict[str, int]:
+    """Atomically ratchet-append surfaced gaps & open questions into `notes.yaml`."""
+    items = [q for res in panel_results if res.ok for q in res.gaps_and_questions]
+    return _atomic_ratchet_merge(Path(notes_path), "notes", "note_id", items)
+
+
 def format_review_digest(panel_results: Sequence[CriticResult]) -> str:
-    """Render a concise Markdown digest of independent multi-model critiques."""
+    """Render a concise Markdown digest of independent multi-model critiques & open questions."""
     lines = ["# Independent Multi-Model Review Digest", ""]
     for res in panel_results:
-        header = f"## {res.critic.name} (`{res.critic.provider}` · role: `{res.critic.role}`)"
+        mode = "web-enabled" if res.critic.allow_web else "closed-context"
+        header = f"## {res.critic.name} (`{res.critic.provider}` · role: `{res.critic.role}` · {mode})"
         lines.append(header)
         if not res.ok:
             lines.append(f"- **ERROR:** {res.error}")
             lines.append("")
             continue
         if not res.findings:
-            lines.append("- No substantive issues flagged.")
+            lines.append("- No substantive defects flagged.")
+        else:
+            for f in res.findings:
+                targets = ", ".join(f["targets"]) if f["targets"] else "general"
+                link_tag = f" · link `{f['link_ref']}`" if f.get("link_ref") else ""
+                lines.append(
+                    f"- **[{f['severity'].upper()}] `{f['critique_id']}`** ({targets}{link_tag}): {f['summary']}"
+                )
+                if f.get("evidence_basis"):
+                    lines.append(f"  - *Basis:* {f['evidence_basis']}")
+                if f.get("suggested_fix"):
+                    lines.append(f"  - *Fix:* {f['suggested_fix']}")
+        if res.gaps_and_questions:
             lines.append("")
-            continue
-        for f in res.findings:
-            targets = ", ".join(f["targets"]) if f["targets"] else "general"
-            lines.append(
-                f"- **[{f['severity'].upper()}] `{f['critique_id']}`** ({targets}): {f['summary']}"
-            )
-            if f.get("evidence_basis"):
-                lines.append(f"  - *Basis:* {f['evidence_basis']}")
-            if f.get("suggested_fix"):
-                lines.append(f"  - *Fix:* {f['suggested_fix']}")
+            lines.append("### Gaps, Blind Spots & Open Questions")
+            for g in res.gaps_and_questions:
+                targets = ", ".join(g["targets"]) if g["targets"] else "general"
+                lines.append(
+                    f"- **[{str(g.get('kind', 'question')).upper()}] `{g['note_id']}`** ({targets}): {g['text']}"
+                )
+                if g.get("why_it_matters"):
+                    lines.append(f"  - *Why it matters:* {g['why_it_matters']}")
+                if g.get("suggested_action"):
+                    lines.append(f"  - *Suggested action:* {g['suggested_action']}")
         lines.append("")
     return "\n".join(lines).strip() + "\n"
