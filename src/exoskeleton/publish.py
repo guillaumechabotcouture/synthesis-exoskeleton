@@ -1327,6 +1327,7 @@ def publish_release(
     narrative_path: Path | str | None = None,
     rag_hits_path: Path | str | None = None,
     figures_dir: Path | str | None = None,
+    next_steps_path: Path | str | None = None,
     brief_stem: str = "READOUT_BRIEF",
     build_docx: bool = False,
     zip_out: Path | str | None = None,
@@ -1451,6 +1452,21 @@ def publish_release(
         docx_path = compile_docx(brief_path, dest / f"{safe_stem}.docx")
         release_files.append(docx_path)
 
+    roadmap_path: Path | None = None
+    if next_steps_path is not None:
+        from exoskeleton.plan import format_roadmap_markdown, validate_next_steps
+
+        nsp = Path(next_steps_path)
+        if not nsp.is_file():
+            raise FileNotFoundError(f"next_steps_path does not exist: {nsp}")
+        ns_doc = yaml.safe_load(nsp.read_text(encoding="utf-8"))
+        ns_errs = validate_next_steps(ns_doc)
+        if ns_errs:
+            raise ValueError("Invalid next_steps YAML:\n- " + "\n- ".join(ns_errs))
+        roadmap_path = dest / "RESEARCH_ROADMAP.md"
+        roadmap_path.write_text(format_roadmap_markdown(ns_doc), encoding="utf-8")
+        release_files.append(roadmap_path)
+
     zip_path: Path | None = None
     if zip_out is not None:
         zip_path = build_release_zip(dest, zip_out, include_files=release_files)
@@ -1461,6 +1477,7 @@ def publish_release(
         "out_dir": str(dest),
         "brief_md": str(brief_path),
         "index_md": str(index_path),
+        "roadmap_md": str(roadmap_path) if roadmap_path else None,
         "n_packets": len(claims),
         "n_figures": len(figures_manifest),
         "docx": str(docx_path) if docx_path else None,

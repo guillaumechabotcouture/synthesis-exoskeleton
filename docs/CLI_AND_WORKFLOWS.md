@@ -1,6 +1,6 @@
 # CLI Reference, Workflows & Troubleshooting
 
-Complete command reference, end-to-end living-synthesis playbook, Python API quick reference, and operational best practices for `synthesis-exoskeleton v1.0.0`.
+Complete command reference, end-to-end living-synthesis playbook, Python API quick reference, and operational best practices for `synthesis-exoskeleton v1.1.0`.
 
 ---
 
@@ -21,7 +21,7 @@ pip install -e ".[api]"
 
 | Extra | Packages | Unlocks |
 |---|---|---|
-| *(core)* | `pyyaml` | `validate`, `audit`, `diff`, `iterate`, `review`, `rag-index`/`rag-query` (BM25), Markdown `publish` |
+| *(core)* | `pyyaml` | `validate`, `audit`, `diff`, `iterate`, `review`, `plan`, `rag-index`/`rag-query` (BM25), Markdown `publish` |
 | `[docx]` | `python-docx` | Publication-grade styled Word `.docx` export (`publish --docx`, `docx`) |
 | `[charts]` | `matplotlib` | 300-DPI standard figures (`charts`) |
 | `[rag]` | `openai`, `pypdf` | PDF text extraction + dense OpenAI embedding RRF fusion (`--openai-embed`) |
@@ -109,7 +109,24 @@ Built-in critic roles (`ROLE_PROMPTS` in `review.py`):
 - `quantitative_auditor` — unit, denominator, interval, arithmetic, and `>3×` cross-study divergence auditor.
 - `evidence_skeptic` — empirical skeptic checking over-extrapolations and omitted caveats.
 - `contrarian` — structural/mechanistic contrarian testing transportability and internal contradictions.
-- `literature_scout` — pair with `--web-critics` to cross-check recent trials/surveillance with verbatim URLs/DOIs/PMIDs.
+- `literature_scout` — pair with `--web-critics` to cross-check recent trials/surveillance with live web search (`--tools=WebSearch,WebFetch` on Claude, `--search` on Codex) and verbatim URLs/DOIs/PMIDs.
+
+### `exoskeleton plan`
+Runs the 3-stage **Epistemic Planner → Live Public-Data Resolver → Cross-Family Skeptic** loop over the audited ledger and modeling diagnostics. Separates every unresolved uncertainty into three mutually exclusive buckets — **Existing Public-Data Lookups** (resolved live before proposing new work), **Modelable *In Silico* Experiments** (requiring `why_modelable`, `<=3-4` levers, real status-quo comparator, and `decision_flipped`), and **Non-Modelable Real-World Measurements** (requiring `why_non_modelable` identifiability receipts and numeric `decision_gate`) — writing `next_steps.yaml`, `RESEARCH_ROADMAP.md`, and `plan_trace.json`.
+
+```bash
+exoskeleton plan <ledger_dir> <out_dir> \
+  [--studies-audit <studies_audit.json>] \
+  [--review-digest <REVIEW_DIGEST.md>] \
+  [--iteration-report <ITERATION_REPORT.md>] \
+  [--draft <READOUT_BRIEF.md>] \
+  [--planner-provider claude] \
+  [--resolver-provider codex] \
+  [--skeptic-provider codex] \
+  [--max-lookups 6] \
+  [--no-resolve-lookups] \
+  [--no-resume]
+```
 
 ### `exoskeleton charts`
 Renders 300-DPI standard figures (scorecard, interval comparisons, observed-vs-predicted reality checks) plus bespoke LLM-authored Python chart scripts, writing `figures_manifest.json`.
@@ -131,6 +148,7 @@ exoskeleton publish <ledger_dir> <out_dir> \
   [--narrative <narrative.yaml>] \
   [--rag-hits <rag_hits_by_claim.json>] \
   [--figures-dir <figures_dir>] \
+  [--next-steps <next_steps.yaml>] \
   [--brief-stem READOUT_BRIEF] \
   [--docx] \
   [--zip-out <release_bundle.zip>]

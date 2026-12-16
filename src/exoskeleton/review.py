@@ -73,6 +73,7 @@ ROLE_PROMPTS: dict[str, str] = {
 }
 
 _VALID_QUESTION_KINDS = {"gap", "question", "untested_mechanism", "data_need"}
+_VALID_RESOLVABILITY = {"existing_data_lookup", "in_silico_experiment", "empirical_measurement"}
 
 
 @dataclass(frozen=True)
@@ -113,10 +114,13 @@ def build_critic_prompt(
     )
     if critic.allow_web:
         web_guidance = (
-            "WEB / LITERATURE ACCESS IS ENABLED for this review. Actively search recent "
-            "literature, trials, and surveillance reports to check claims and find missing "
-            "counter-evidence. Every external source you invoke MUST include a verbatim URL, "
-            "DOI, or PMID in `evidence_basis`; clearly mark anything unverified."
+            "LIVE WEB / LITERATURE SEARCH IS ENABLED AND REQUIRED for this review. "
+            "You MUST actively execute live web searches (`WebSearch`/`WebFetch` or `web_search`) "
+            "to verify recent literature, trials, surveillance tables, and pricing — do NOT answer "
+            "external checks purely from memory. Every external source you cite MUST include a "
+            "verbatim URL, DOI, or PMID retrieved during this session in `evidence_basis`. If live "
+            "search fails or is unreachable, explicitly prefix `evidence_basis` with `UNVERIFIED_OFFLINE:` "
+            "so the pipeline never mistakes memory guesses for verified external lookups."
         )
     else:
         web_guidance = (
@@ -147,6 +151,7 @@ def build_critic_prompt(
         "    {\n"
         '      "targets": ["<claim_id_or_general>"],\n'
         '      "kind": "gap" | "question" | "untested_mechanism" | "data_need",\n'
+        '      "resolvability": "existing_data_lookup" | "in_silico_experiment" | "empirical_measurement",\n'
         '      "question": "<high-value open question, blind spot, or missing test/data>",\n'
         '      "why_it_matters": "<how answering this could change a decision or credence>",\n'
         '      "suggested_action": "<concrete study, data lookup, or modeling check>"\n'
@@ -284,17 +289,22 @@ def _build_cli_command(critic: CriticSpec) -> list[str]:
     """Construct exact CLI argv for claude, codex, or gemini respecting `allow_web`."""
     provider = critic.provider.lower()
     if provider == "claude":
-        disallowed = (
-            "Write,Edit,Bash,Read,Glob,Grep"
-            if critic.allow_web
-            else "Write,Edit,Bash,WebFetch,WebSearch,Read,Glob,Grep"
-        )
-        cmd = [
-            "claude",
-            "--print",
-            "--permission-mode=bypassPermissions",
-            f"--disallowedTools={disallowed}",
-        ]
+        if critic.allow_web:
+            cmd = [
+                "claude",
+                "--print",
+                "--permission-mode=bypassPermissions",
+                "--tools=WebSearch,WebFetch",
+                "--allowedTools=WebSearch,WebFetch",
+                "--disallowedTools=Write,Edit,Bash,Read,Glob,Grep",
+            ]
+        else:
+            cmd = [
+                "claude",
+                "--print",
+                "--permission-mode=bypassPermissions",
+                "--disallowedTools=Write,Edit,Bash,WebFetch,WebSearch,Read,Glob,Grep",
+            ]
         if critic.model:
             cmd += ["--model", critic.model]
         return cmd
@@ -470,19 +480,21 @@ def run_blind_review_panel(
                 qsig = hashlib.sha256(
                     f"{spec.provider}|{spec.role}|{','.join(sorted(targets))}|{qtext}".encode("utf-8")
                 ).hexdigest()[:8]
-                norm_gaps.append(
-                    {
-                        "note_id": f"Q-{spec.provider}-{qsig}",
-                        "author": spec.name,
-                        "provider": spec.provider,
-                        "role": spec.role,
-                        "kind": kind,
-                        "targets": targets,
-                        "text": qtext,
-                        "why_it_matters": str(g.get("why_it_matters") or "").strip(),
-                        "suggested_action": str(g.get("suggested_action") or "").strip(),
-                    }
-                )
+                gap_entry: dict[str, Any] = {
+                    "note_id": f"Q-{spec.provider}-{qsig}",
+                    "author": spec.name,
+                    "provider": spec.provider,
+                    "role": spec.role,
+                    "kind": kind,
+                    "targets": targets,
+                    "text": qtext,
+                    "why_it_matters": str(g.get("why_it_matters") or "").strip(),
+                    "suggested_action": str(g.get("suggested_action") or "").strip(),
+                }
+                raw_res = str(g.get("resolvability") or "").strip().lower().replace("-", "_").replace(" ", "_")
+                if raw_res in _VALID_RESOLVABILITY:
+                    gap_entry["resolvability"] = raw_res
+                norm_gaps.append(gap_entry)
 
             return CriticResult(
                 critic=spec,

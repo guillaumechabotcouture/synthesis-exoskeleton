@@ -12,6 +12,7 @@ from exoskeleton.charts import generate_standard_charts
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.iterate import IterateConfig, run_hybrid_iteration
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
+from exoskeleton.plan import PlanConfig, run_epistemic_plan
 from exoskeleton.publish import compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, make_openai_embed_fn
 from exoskeleton.review import (
@@ -110,6 +111,7 @@ def main(argv: list[str] | None = None) -> int:
     p_pub.add_argument("--narrative", help="Optional narrative.yaml (fallback template or glossary for acronym checks).")
     p_pub.add_argument("--rag-hits", help="Optional per-claim RAG hits JSON.")
     p_pub.add_argument("--figures-dir", help="Optional directory containing PNG figures to embed.")
+    p_pub.add_argument("--next-steps", help="Optional next_steps.yaml from `exoskeleton plan` to render & bundle as RESEARCH_ROADMAP.md.")
     p_pub.add_argument("--brief-stem", default="READOUT_BRIEF", help="Output filename stem (without extension).")
     p_pub.add_argument("--docx", action="store_true", help="Compile styled Word .docx.")
     p_pub.add_argument("--zip-out", help="Optional path to write verified .zip release bundle.")
@@ -137,6 +139,26 @@ def main(argv: list[str] | None = None) -> int:
     p_it.add_argument("--max-rounds", type=int, default=1, help="Maximum triage->investigate->patch->gatekeep rounds (default: 1).")
     p_it.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoints in out_dir/checkpoints/.")
     p_it.add_argument("--apply", action="store_true", help="Atomically apply validated, gatekept patches to ledger_dir (default: dry-run).")
+
+    p_pl = sub.add_parser(
+        "plan",
+        help="Epistemic triage & next-experiment planner (Existing-Data Lookups -> Modelable In Silico Experiments vs. Non-Modelable Real Measurements + Fresh-Context Skeptic).",
+    )
+    p_pl.add_argument("ledger_dir", help="Path to local YAML ledger directory.")
+    p_pl.add_argument("out_dir", help="Output directory for next_steps.yaml, RESEARCH_ROADMAP.md, and checkpoints/.")
+    p_pl.add_argument("--studies-audit", help="Optional studies_audit.json path.")
+    p_pl.add_argument("--review-digest", help="Optional multi-LLM review digest Markdown path.")
+    p_pl.add_argument("--iteration-report", help="Optional Hybrid C+D ITERATION_REPORT.md path.")
+    p_pl.add_argument("--draft", help="Optional current executive brief Markdown path.")
+    p_pl.add_argument("--planner-provider", default="claude", help="Provider for Stage 1 Epistemic Planner (default: claude).")
+    p_pl.add_argument("--planner-model", help="Optional model override for Stage 1 Planner (defaults to claude-sonnet-4-6 for claude).")
+    p_pl.add_argument("--resolver-provider", default="codex", help="Web-enabled provider for Stage 2 Bucket-1 lookups (default: codex).")
+    p_pl.add_argument("--resolver-model", help="Optional model override for Stage 2 live lookup resolver.")
+    p_pl.add_argument("--skeptic-provider", help="Cross-family provider for Stage 3 Skeptic (defaults to codex if planner=claude else claude).")
+    p_pl.add_argument("--skeptic-model", help="Optional model override for Stage 3 Skeptic.")
+    p_pl.add_argument("--no-resolve-lookups", action="store_true", help="Skip Stage 2 live web lookup execution (offline mode).")
+    p_pl.add_argument("--max-lookups", type=int, default=6, help="Maximum Bucket-1 existing-data lookups to resolve (default: 6).")
+    p_pl.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoints in out_dir/checkpoints/.")
 
     args = parser.parse_args(argv)
 
@@ -250,6 +272,7 @@ def main(argv: list[str] | None = None) -> int:
             narrative_path=args.narrative,
             rag_hits_path=args.rag_hits,
             figures_dir=args.figures_dir,
+            next_steps_path=args.next_steps,
             brief_stem=args.brief_stem,
             build_docx=args.docx,
             zip_out=args.zip_out,
@@ -304,6 +327,59 @@ def main(argv: list[str] | None = None) -> int:
                     "errors": res.errors,
                     "report_path": str(res.report_path),
                     "plan_path": str(res.plan_path),
+                },
+                indent=2,
+            )
+        )
+        return 0 if res.ok else 1
+
+    if args.command == "plan":
+        planner_prov = args.planner_provider
+        skeptic_prov = args.skeptic_provider or ("codex" if planner_prov.lower() == "claude" else "claude")
+        planner_model = (
+            args.planner_model
+            if args.planner_model is not None
+            else ("claude-sonnet-4-6" if planner_prov.lower() == "claude" else None)
+        )
+        skeptic_model = (
+            args.skeptic_model
+            if args.skeptic_model is not None
+            else ("claude-sonnet-4-6" if skeptic_prov.lower() == "claude" else None)
+        )
+        cfg = PlanConfig(
+            planner_provider=planner_prov,
+            planner_model=planner_model,
+            resolver_provider=args.resolver_provider,
+            resolver_model=args.resolver_model,
+            skeptic_provider=skeptic_prov,
+            skeptic_model=skeptic_model,
+            resolve_lookups=not args.no_resolve_lookups,
+            max_lookups=args.max_lookups,
+            resume=not args.no_resume,
+        )
+        res = run_epistemic_plan(
+            args.ledger_dir,
+            args.out_dir,
+            config=cfg,
+            studies_audit_path=args.studies_audit,
+            review_digest_path=args.review_digest,
+            iteration_report_path=args.iteration_report,
+            draft_path=args.draft,
+        )
+        print(
+            json.dumps(
+                {
+                    "ok": res.ok,
+                    "n_lookups": res.n_lookups,
+                    "n_lookups_resolved": res.n_lookups_resolved,
+                    "n_in_silico": res.n_in_silico,
+                    "n_empirical": res.n_empirical,
+                    "n_do_not_model": res.n_do_not_model,
+                    "skeptic_verdict_counts": res.skeptic_verdict_counts,
+                    "validation_errors": res.validation_errors,
+                    "errors": res.errors,
+                    "next_steps_path": str(res.next_steps_path),
+                    "roadmap_md_path": str(res.roadmap_md_path),
                 },
                 indent=2,
             )

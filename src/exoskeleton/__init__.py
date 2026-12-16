@@ -19,6 +19,15 @@ from exoskeleton.iterate import (
     run_hybrid_iteration,
 )
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
+from exoskeleton.plan import (
+    PlanConfig,
+    PlanResult,
+    PlanStageCall,
+    build_plan_cli_command,
+    format_roadmap_markdown,
+    run_epistemic_plan,
+    validate_next_steps,
+)
 from exoskeleton.publish import build_release_zip, compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, chunk_text, make_openai_embed_fn, normalize_ligatures
 from exoskeleton.review import (
@@ -41,11 +50,15 @@ __all__ = [
     "HybridRAG",
     "IterateConfig",
     "IterateResult",
+    "PlanConfig",
+    "PlanResult",
+    "PlanStageCall",
     "StageCall",
     "apply_patch_plan_to_ledger",
     "audit_studies_registry",
     "audit_study_dir",
     "build_critic_prompt",
+    "build_plan_cli_command",
     "build_release_zip",
     "chunk_text",
     "collect_evidence_receipts",
@@ -58,6 +71,7 @@ __all__ = [
     "find_dropped_receipts",
     "format_diff_markdown",
     "format_review_digest",
+    "format_roadmap_markdown",
     "generate_standard_charts",
     "load_ledger",
     "make_openai_embed_fn",
@@ -71,6 +85,8 @@ __all__ = [
     "publish_release",
     "resolve_final_patch_plan",
     "run_blind_review_panel",
+    "run_epistemic_plan",
     "run_hybrid_iteration",
     "validate_ledger",
+    "validate_next_steps",
 ]

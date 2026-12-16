@@ -383,7 +383,9 @@ def test_review_web_flags_logic_links_and_gaps_to_notes(tmp_path: Path) -> None:
     # Closed vs web-enabled CLI command construction
     c_closed = _build_cli_command(CriticSpec(name="c1", provider="claude", role="logic_auditor", allow_web=False))
     c_web = _build_cli_command(CriticSpec(name="c2", provider="claude", role="literature_scout", allow_web=True))
-    assert "WebSearch" in " ".join(c_closed) and "WebSearch" not in " ".join(c_web)
+    assert any(tok.startswith("--disallowedTools=") and "WebSearch" in tok for tok in c_closed)
+    assert "--tools=WebSearch,WebFetch" in c_web and "--allowedTools=WebSearch,WebFetch" in c_web
+    assert all(not (tok.startswith("--disallowedTools=") and "WebSearch" in tok) for tok in c_web)
 
     x_closed = _build_cli_command(CriticSpec(name="x1", provider="codex", role="logic_auditor", allow_web=False))
     x_web = _build_cli_command(CriticSpec(name="x2", provider="codex", role="literature_scout", allow_web=True))
@@ -404,10 +406,11 @@ def test_review_web_flags_logic_links_and_gaps_to_notes(tmp_path: Path) -> None:
         )
 
     def mock_scout(prompt: str, spec: CriticSpec) -> str:
-        assert "WEB / LITERATURE ACCESS IS ENABLED" in prompt
+        assert "LIVE WEB / LITERATURE SEARCH IS ENABLED" in prompt
         return (
             '```json\n'
             '{"findings": [], "gaps_and_questions": [{"targets": ["general"], "kind": "data_need", '
+            '"resolvability": "existing_data_lookup", '
             '"question": "Are 2025 regional audit surveys published yet?", '
             '"why_it_matters": "Updates anchor F1.", "suggested_action": "Check registry."}]}\n```'
         )
