@@ -933,6 +933,37 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
                 r._r.append(instr)
                 r._r.append(fld_end)
 
+    def _add_hyperlink(p, label: str, url: str, base_pt: float) -> None:
+        r_id = p.part.relate_to(
+            url,
+            "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink",
+            is_external=True,
+        )
+        hl = OxmlElement("w:hyperlink")
+        hl.set(qn("r:id"), r_id)
+        run_el = OxmlElement("w:r")
+        rPr = OxmlElement("w:rPr")
+        rFonts = OxmlElement("w:rFonts")
+        rFonts.set(qn("w:ascii"), "Calibri")
+        rFonts.set(qn("w:hAnsi"), "Calibri")
+        rPr.append(rFonts)
+        sz = OxmlElement("w:sz")
+        sz.set(qn("w:val"), str(int(round(base_pt * 2))))
+        rPr.append(sz)
+        col = OxmlElement("w:color")
+        col.set(qn("w:val"), "1A5699")
+        rPr.append(col)
+        u = OxmlElement("w:u")
+        u.set(qn("w:val"), "single")
+        rPr.append(u)
+        run_el.append(rPr)
+        t = OxmlElement("w:t")
+        t.set(qn("xml:space"), "preserve")
+        t.text = label
+        run_el.append(t)
+        hl.append(run_el)
+        p._p.append(hl)
+
     def _add_runs(p, text: str, base_pt: float = 9.8, color=dark, bold_default: bool = False) -> None:
         segments = re.split(r"<br\s*/?>", text, flags=re.IGNORECASE)
         for seg_idx, seg in enumerate(segments):
@@ -942,9 +973,19 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
                 if not part:
                     continue
                 if part.startswith("[") and "](" in part and part.endswith(")"):
-                    lbl = part[1 : part.index("](")]
-                    r = p.add_run(lbl)
-                    r.bold, r.font.name, r.font.size, r.font.color.rgb = True, "Calibri", Pt(base_pt), link_blue
+                    sep_idx = part.index("](")
+                    lbl = part[1:sep_idx]
+                    href = part[sep_idx + 2 : -1].strip()
+                    if href.startswith(("http://", "https://")):
+                        _add_hyperlink(p, lbl, href, base_pt)
+                    else:
+                        r = p.add_run(lbl)
+                        r.bold, r.font.name, r.font.size, r.font.color.rgb = (
+                            True,
+                            "Calibri",
+                            Pt(base_pt),
+                            link_blue,
+                        )
                     continue
                 if part.startswith("`") and part.endswith("`"):
                     r = p.add_run(part[1:-1])

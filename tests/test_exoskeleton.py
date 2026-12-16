@@ -787,16 +787,19 @@ def test_docx_breaks_table_header_keep_and_list_restart(tmp_path: Path) -> None:
         "## Table Check\n\n"
         "| Col A | Col B |\n"
         "| --- | --- |\n"
-        "| Row 1 | Line one<br>Line two<br/>Line three |\n",
+        "| Row 1 | Line one<br>Line two<br/>Line three |\n\n"
+        "See primary source [DOI 10.1000/example](https://doi.org/10.1000/example).\n",
         encoding="utf-8",
     )
     out_docx = tmp_path / "format_check.docx"
     assert cli_main(["docx", str(md), "-o", str(out_docx)]) == 0
     with zipfile.ZipFile(out_docx) as dz:
         xml = dz.read("word/document.xml").decode("utf-8")
+        rels = dz.read("word/_rels/document.xml.rels").decode("utf-8")
     assert "&lt;br&gt;" not in xml and "<br>" not in xml
     assert "<w:br/>" in xml
     assert "<w:keepNext/>" in xml
+    assert "<w:hyperlink" in xml and "https://doi.org/10.1000/example" in rels
     assert "ListNumber" not in xml and "Restarted first item" in xml
 
 
