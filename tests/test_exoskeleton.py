@@ -713,3 +713,59 @@ def test_custom_llm_authored_figure_runner_without_matplotlib(tmp_path: Path) ->
     manifest = json.loads((figs_dir / "figures_manifest.json").read_text(encoding="utf-8"))
     assert manifest[0]["anchor"] == "after_executive_summary"
 
+
+def test_freeform_brief_md_publish_docx_cli_and_critic_reflection(tmp_path: Path) -> None:
+    # 1. Critic big-picture overall_reflection renders cleanly in digest
+    def mock_big_picture(prompt: str, spec: CriticSpec) -> str:
+        assert "overall_reflection" in prompt
+        return (
+            '```json\n'
+            '{"overall_reflection": "The framing focuses too narrowly on unit costs and ignores delivery capacity.", '
+            '"findings": [], "gaps_and_questions": []}\n```'
+        )
+
+    res = run_blind_review_panel(
+        draft_text="Synthetic draft.",
+        context_text="Synthetic context.",
+        critics=[CriticSpec(name="c-big", provider="codex", role="contrarian")],
+        runner_overrides={"c-big": mock_big_picture},
+    )
+    assert res[0].ok is True
+    assert "delivery capacity" in res[0].overall_reflection
+    assert "Big-Picture Reflection:" in format_review_digest(res)
+
+    # 2. Free-form LLM-authored Markdown brief published with ledger validation + Evidence Packets + styled DOCX
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+
+    freeform_md = tmp_path / "my_freeform_brief.md"
+    freeform_md.write_text(
+        "# Bespoke LLM-Authored Synthesis\n\n"
+        "A completely free-form narrative written without rigid YAML Mad-Libs slots.\n\n"
+        "| Option | Annual Cost |\n| --- | --- |\n| Plan A | $125M/yr |\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "rel_freeform"
+    zip_out = tmp_path / "freeform_packet.zip"
+    summary = publish_release(
+        ledger_dir,
+        out_dir,
+        brief_md_path=freeform_md,
+        brief_stem="BESPOKE_BRIEF",
+        build_docx=True,
+        zip_out=zip_out,
+    )
+    assert summary["brief_mode"] == "freeform_md"
+    assert "without rigid YAML Mad-Libs slots" in Path(summary["brief_md"]).read_text(encoding="utf-8")
+    assert Path(summary["docx"]).is_file()
+    with zipfile.ZipFile(summary["docx"]) as dz:
+        xml = dz.read("word/document.xml").decode("utf-8")
+    assert "$125M/yr" in xml and 'w:fill="16325C"' in xml
+
+    # 3. Standalone `exoskeleton docx` CLI compiles any Markdown file directly
+    standalone_docx = tmp_path / "standalone.docx"
+    assert cli_main(["docx", str(freeform_md), "-o", str(standalone_docx)]) == 0
+    assert standalone_docx.is_file()
+

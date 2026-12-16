@@ -35,20 +35,26 @@ exoskeleton review /path/to/draft.md \
   --notes-yaml /path/to/ledger/notes.yaml \
   --digest-out /path/to/derived/REVIEW_DIGEST.md
 
-# 4. Generate 300-DPI synthesis figures + Human-Reader Brief (MD + DOCX + ZIP) + Diff
+# 4. Generate 300-DPI standard + bespoke LLM-authored figures
 exoskeleton charts /path/to/derived/figures \
   --studies-audit /path/to/derived/studies_audit.json \
+  --ledger /path/to/ledger \
   --chart-specs /path/to/ledger/chart_specs.yaml
 
+# 5. Publish a FREE-FORM LLM-authored Markdown brief (--brief-md recommended; omit for YAML auto-draft)
+#    plus uniform 4-Axis Evidence Packets, styled Word DOCX, and manifest-verified ZIP
 exoskeleton publish /path/to/ledger /path/to/releases/v2 \
+  --brief-md /path/to/freeform_synthesis_brief.md \
   --studies-audit /path/to/derived/studies_audit.json \
-  --narrative /path/to/ledger/narrative.yaml \
   --figures-dir /path/to/derived/figures \
   --brief-stem WORKING_GROUP_BRIEF_v2_READER \
   --docx \
   --zip-out /path/to/releases/WorkingGroup_Packet_v2.zip
 
-exoskeleton validate /path/to/ledger --snapshot-out /path/to/snapshots/v2.json
+# Or compile any standalone Markdown brief (+ figures) directly to a styled Word .docx
+exoskeleton docx /path/to/freeform_synthesis_brief.md -o /path/to/brief.docx
+
+exoskeleton validate /path/to/ledger --studies-audit /path/to/derived/studies_audit.json --snapshot-out /path/to/snapshots/v2.json
 exoskeleton diff /path/to/snapshots/v1.json /path/to/snapshots/v2.json
 ```
 

@@ -11,7 +11,7 @@ from exoskeleton.audit import audit_studies_registry
 from exoskeleton.charts import generate_standard_charts
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
-from exoskeleton.publish import publish_release
+from exoskeleton.publish import compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, make_openai_embed_fn
 from exoskeleton.review import (
     CriticSpec,
@@ -101,16 +101,21 @@ def main(argv: list[str] | None = None) -> int:
     p_ch.add_argument("--chart-specs", help="Optional chart_specs.yaml path.")
     p_ch.add_argument("--ledger", help="Optional local ledger directory passed to custom figure scripts.")
 
-    p_pub = sub.add_parser("publish", help="Render Evidence Packets, Master Reader Brief, and optional DOCX/ZIP.")
+    p_pub = sub.add_parser("publish", help="Validate ledger, generate Evidence Packets, and package Master Brief (free-form or YAML) + DOCX/ZIP.")
     p_pub.add_argument("ledger_dir", help="Path to local ledger directory.")
     p_pub.add_argument("out_dir", help="Output release directory.")
+    p_pub.add_argument("--brief-md", help="Recommended: path to a free-form LLM-authored Markdown brief (skips YAML template).")
     p_pub.add_argument("--studies-audit", help="Optional studies_audit.json path.")
-    p_pub.add_argument("--narrative", help="Optional narrative.yaml (title, summary, glossary, captions).")
+    p_pub.add_argument("--narrative", help="Optional narrative.yaml (fallback template or glossary for acronym checks).")
     p_pub.add_argument("--rag-hits", help="Optional per-claim RAG hits JSON.")
     p_pub.add_argument("--figures-dir", help="Optional directory containing PNG figures to embed.")
     p_pub.add_argument("--brief-stem", default="READOUT_BRIEF", help="Output filename stem (without extension).")
-    p_pub.add_argument("--docx", action="store_true", help="Compile Word .docx via pandoc.")
+    p_pub.add_argument("--docx", action="store_true", help="Compile styled Word .docx.")
     p_pub.add_argument("--zip-out", help="Optional path to write verified .zip release bundle.")
+
+    p_doc = sub.add_parser("docx", help="Compile any free-form Markdown brief (+ figures) into a styled Word .docx.")
+    p_doc.add_argument("md_path", help="Path to Markdown file.")
+    p_doc.add_argument("-o", "--output", help="Output .docx path (defaults to <md_path>.docx).")
 
     args = parser.parse_args(argv)
 
@@ -219,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         summary = publish_release(
             args.ledger_dir,
             args.out_dir,
+            brief_md_path=args.brief_md,
             studies_audit_path=args.studies_audit,
             narrative_path=args.narrative,
             rag_hits_path=args.rag_hits,
@@ -228,6 +234,13 @@ def main(argv: list[str] | None = None) -> int:
             zip_out=args.zip_out,
         )
         print(json.dumps(summary, indent=2))
+        return 0
+
+    if args.command == "docx":
+        src = Path(args.md_path)
+        dst = Path(args.output) if args.output else src.with_suffix(".docx")
+        out_p = compile_docx(src, dst)
+        print(f"[exoskeleton docx] Wrote styled Word document to {out_p}")
         return 0
 
     return 2

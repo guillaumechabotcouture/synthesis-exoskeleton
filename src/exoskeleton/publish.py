@@ -1306,6 +1306,7 @@ def publish_release(
     ledger_dir: Path | str,
     out_dir: Path | str,
     *,
+    brief_md_path: Path | str | None = None,
     studies_audit_path: Path | str | None = None,
     narrative_path: Path | str | None = None,
     rag_hits_path: Path | str | None = None,
@@ -1314,12 +1315,19 @@ def publish_release(
     build_docx: bool = False,
     zip_out: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Validate ledger, render Evidence Packets + Master Brief + optional styled DOCX/ZIP."""
+    """Validate ledger, render Evidence Packets + Master Brief (free-form or YAML) + styled DOCX/ZIP."""
     safe_stem = _safe_filename_stem(brief_stem, "brief_stem")
     ledger = load_ledger(ledger_dir)
     errors = validate_ledger(ledger)
     if errors:
         raise ValueError("Cannot publish release — ledger validation failed:\n- " + "\n- ".join(errors))
+
+    custom_brief_text: str | None = None
+    if brief_md_path is not None:
+        bp = Path(brief_md_path)
+        if not bp.is_file():
+            raise FileNotFoundError(f"brief_md_path does not exist: {bp}")
+        custom_brief_text = bp.read_text(encoding="utf-8")
 
     studies_audit: dict[str, dict[str, Any]] = {}
     if studies_audit_path is not None:
@@ -1409,7 +1417,11 @@ def publish_release(
     index_path.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
     release_files.append(index_path)
 
-    brief_md = _render_master_brief(ledger, studies_audit, narrative, figures_manifest)
+    brief_md = (
+        custom_brief_text
+        if custom_brief_text is not None
+        else _render_master_brief(ledger, studies_audit, narrative, figures_manifest)
+    )
     brief_path = dest / f"{safe_stem}.md"
     brief_path.write_text(brief_md, encoding="utf-8")
     release_files.append(brief_path)
@@ -1429,6 +1441,7 @@ def publish_release(
 
     return {
         "ok": True,
+        "brief_mode": "freeform_md" if custom_brief_text is not None else "yaml_template",
         "out_dir": str(dest),
         "brief_md": str(brief_path),
         "index_md": str(index_path),

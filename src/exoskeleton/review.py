@@ -90,6 +90,7 @@ class CriticResult:
     raw_text: str
     findings: list[dict[str, Any]] = field(default_factory=list)
     gaps_and_questions: list[dict[str, Any]] = field(default_factory=list)
+    overall_reflection: str = ""
     error: str | None = None
 
 
@@ -124,6 +125,7 @@ def build_critic_prompt(
         "Be concise, concrete, and cite exact numbers, logical steps (`link_ref`), or IDs.\n\n"
         "Return ONLY a JSON object inside a ```json fenced block with schema:\n"
         "{\n"
+        '  "overall_reflection": "<optional 1-2 paragraph big-picture critique: are we asking the right question, missing a paradigm, or overly anchored on one framing?>",\n'
         '  "findings": [\n'
         "    {\n"
         '      "severity": "pivotal" | "non_pivotal",\n'
@@ -211,6 +213,27 @@ def extract_review_payload(
             return items, gaps, None
 
     return None, [], "no valid JSON `{\"findings\": [...]}` envelope found (truncated or non-JSON output)"
+
+
+def extract_overall_reflection(raw_text: str) -> str:
+    """Extract optional free-form `overall_reflection` essay from critic JSON output."""
+    candidates: list[str] = []
+    fenced = list(re.finditer(r"```(?:json)?\s*\n(.*?)```", raw_text, re.DOTALL | re.IGNORECASE))
+    for match in reversed(fenced):
+        candidates.append(match.group(1).strip())
+    stripped = raw_text.strip()
+    if stripped.startswith("{"):
+        candidates.append(stripped)
+    for cand in candidates:
+        if not cand:
+            continue
+        try:
+            parsed = json.loads(cand)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("overall_reflection"), str):
+            return parsed["overall_reflection"].strip()
+    return ""
 
 
 def extract_findings(raw_text: str) -> tuple[list[dict[str, Any]] | None, str | None]:
@@ -460,6 +483,7 @@ def run_blind_review_panel(
                 raw_text=raw,
                 findings=normalized,
                 gaps_and_questions=norm_gaps,
+                overall_reflection=extract_overall_reflection(raw),
             )
         except Exception as exc:
             return CriticResult(critic=spec, ok=False, raw_text=raw, findings=[], error=str(exc))
@@ -544,6 +568,9 @@ def format_review_digest(panel_results: Sequence[CriticResult]) -> str:
             lines.append(f"- **ERROR:** {res.error}")
             lines.append("")
             continue
+        if res.overall_reflection:
+            lines.append(f"> **Big-Picture Reflection:** {res.overall_reflection}")
+            lines.append("")
         if not res.findings:
             lines.append("- No substantive defects flagged.")
         else:
