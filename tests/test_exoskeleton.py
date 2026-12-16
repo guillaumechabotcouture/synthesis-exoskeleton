@@ -547,9 +547,10 @@ def test_publish_reader_brief_pseudo_bayesian_clean_zip_and_docx_dollars(tmp_pat
 
     brief = Path(summary["brief_md"]).read_text(encoding="utf-8")
     assert "Decision Action Playbook" in brief
-    assert "How to Read Confidence Tiers & Credence Bands" in brief
+    assert "How to Read Certainty" in brief
     assert "Pre-Existing Knowledge Confirmed" in brief
     assert "What Would Reopen It" in brief
+    assert "Appendix A. Complete Claim Index" in brief
     assert "CR-EL" in brief
     assert r"P(Y\|X)" in (out_dir / "evidence_packets" / "C1.md").read_text(encoding="utf-8")
     pkt_c1 = (out_dir / "evidence_packets" / "C1.md").read_text(encoding="utf-8")
@@ -659,6 +660,6 @@ def test_charts_manifest_and_inline_figure_anchoring(tmp_path: Path) -> None:
     brief = Path(summary["brief_md"]).read_text(encoding="utf-8")
     assert "![Figure 1. Synthetic study tier scorecard.](figures/fig1_scorecard.png)" in brief
     assert "*Figure 1." not in brief
-    assert brief.index("fig1_scorecard.png") < brief.index("## 1. What Knowledge Is New")
+    assert brief.index("fig1_scorecard.png") < brief.index("## Key Findings by Decision Theme")
     assert brief.index("### Core Portfolio") < brief.index("fig2_checks.png")
 

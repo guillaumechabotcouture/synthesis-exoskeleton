@@ -44,11 +44,15 @@ ROLE_PROMPTS: dict[str, str] = {
         "sections or studies, and claims whose confidence exceeds the evidence."
     ),
     "logic_auditor": (
-        "Act as a formal logical-link auditor. Inspect EVERY claim's `derivation_chain` "
-        "(step-1 -> step-2 -> step-3) and every `fact/study -> claim` link in the provided "
-        "context. For each link, check for: (a) non-sequiturs where the conclusion outruns "
-        "the premise, (b) hidden assumptions or unverified causal leaps, (c) scope or setting "
-        "extrapolation jumps, (d) cited facts/studies that do not actually back the step, and "
+        "Act as a formal logical-link and anti-failure-funnel auditor. Inspect EVERY claim's "
+        "`derivation_chain` (step-1 -> step-2 -> step-3) and every `fact/study -> claim` link "
+        "against the primary `facts.yaml` and `studies_audit.json` records. Specifically hunt for: "
+        "(a) FAILURE-FUNNEL DRIFT where a summary or claim alters a number, denominator, year, "
+        "time horizon, or qualifier from the primary fact; "
+        "(b) CONFIDENCE LAUNDERING where observation-level certainty (e.g. a survey count) is "
+        "silently inherited by an untested causal mechanism or policy recommendation; "
+        "(c) non-sequiturs, scale mismatches (e.g. ratio vs excess-over-null), or scope jumps; "
+        "(d) cited facts/studies that do not actually back the step; and "
         "(e) downstream ripple effects if a fragile link breaks. Always populate `link_ref` "
         "(e.g., `C03:step-3` or `F18->C13`) for every finding."
     ),

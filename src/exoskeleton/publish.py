@@ -439,8 +439,10 @@ def _render_master_brief(
     narrative: dict[str, Any],
     figures: list[dict[str, str]],
 ) -> str:
+    """Render an executive-first Master Brief ordered by importance, with technical details in Appendices."""
     claims = ledger.get("claims", {})
     critiques = ledger.get("critiques", {})
+    notes = ledger.get("notes", {})
     title = narrative.get("title", "Working Group Synthesis Readout")
     subtitle = narrative.get(
         "subtitle",
@@ -449,27 +451,45 @@ def _render_master_brief(
 
     lines = [f"# {title}", "", f"*{subtitle}*", ""]
 
-    numbered_figs = [(i, fig) for i, fig in enumerate(figures, start=1)]
     anchored_figs: dict[str, list[tuple[int, dict[str, str]]]] = defaultdict(list)
     unanchored_figs: list[tuple[int, dict[str, str]]] = []
-    for num, fig in numbered_figs:
+    for idx, fig in enumerate(figures):
         anc = str(fig.get("anchor") or "").strip()
         if anc:
-            anchored_figs[anc].append((num, fig))
+            anchored_figs[anc].append((idx, fig))
         else:
-            unanchored_figs.append((num, fig))
-    emitted_fig_nums: set[int] = set()
+            unanchored_figs.append((idx, fig))
+    emitted_fig_idxs: set[int] = set()
+    fig_counter = 0
+
+    def _emit_fig(idx: int, fig: dict[str, str]) -> None:
+        nonlocal fig_counter
+        fig_counter += 1
+        lines.extend(_render_figure_block(fig_counter, fig))
+        emitted_fig_idxs.add(idx)
 
     def _emit_anchor(key: str) -> None:
-        for num, fig in anchored_figs.get(key, []):
-            lines.extend(_render_figure_block(num, fig))
-            emitted_fig_nums.add(num)
+        for idx, fig in anchored_figs.get(key, []):
+            _emit_fig(idx, fig)
 
+    # 1. Executive Summary (Page 1 pyramid — clear prose first)
     if narrative.get("executive_summary"):
-        lines += ["## Executive Bottom Line", "", str(narrative["executive_summary"]).strip(), ""]
+        lines += ["## Executive Summary", "", str(narrative["executive_summary"]).strip(), ""]
         _emit_anchor("after_executive_summary")
 
-    # Optional "What Changed Since Previous Version — And Why" callout
+    # 2. Decision Action Playbook (Immediate "what to do" right up front)
+    playbook = narrative.get("decision_playbook")
+    if playbook:
+        lines += ["## Decision Action Playbook", ""]
+        if isinstance(playbook, str):
+            lines += [playbook.strip(), ""]
+        else:
+            pb_tbl = _render_evidence_table(playbook)
+            if pb_tbl:
+                lines += pb_tbl + [""]
+        _emit_anchor("after_playbook")
+
+    # 3. What Changed Since Previous Version — And Why (For returning readers)
     changes_prev = narrative.get("changes_since_previous")
     if changes_prev:
         chg_title = narrative.get(
@@ -484,7 +504,7 @@ def _render_master_brief(
             if chg_tbl:
                 lines += chg_tbl + [""]
         if narrative.get("unchanged_from_previous"):
-            lines += ["### Preserved Unchanged From Previous Version (Verified Guardrails & Context)", ""]
+            lines += ["### Preserved Unchanged From Previous Version", ""]
             unch = narrative["unchanged_from_previous"]
             if isinstance(unch, str):
                 lines += [unch.strip(), ""]
@@ -494,21 +514,9 @@ def _render_master_brief(
                 lines.append("")
         _emit_anchor("after_changes_since_previous")
 
-    # Optional Action Playbook
-    playbook = narrative.get("decision_playbook")
-    if playbook:
-        lines += ["## Decision Action Playbook", ""]
-        if isinstance(playbook, str):
-            lines += [playbook.strip(), ""]
-        else:
-            pb_tbl = _render_evidence_table(playbook)
-            if pb_tbl:
-                lines += pb_tbl + [""]
-        _emit_anchor("after_playbook")
-
-    # Optional Confidence & Credence Guide
+    # Optional brief reading guide (Epistemic layers & anti-failure-funnel separation)
     if narrative.get("confidence_guide"):
-        lines += ["## How to Read Confidence Tiers & Credence Bands", "", str(narrative["confidence_guide"]).strip(), ""]
+        lines += ["## How to Read Certainty (Separating Observed Facts from Model Inferences)", "", str(narrative["confidence_guide"]).strip(), ""]
 
     active_ids = sorted(
         cid
@@ -521,10 +529,117 @@ def _render_master_brief(
         if c.get("tier") == "retracted" or c.get("superseded_by")
     )
 
-    # Compact 4-column executive scan matrix (avoids crushed 6-column portrait towers!)
-    sec_num = 1
+    if unanchored_figs:
+        lines += ["## Key Synthesis Figures", ""]
+        for idx, fig in unanchored_figs:
+            _emit_fig(idx, fig)
+
+    # 4. Main Findings Ordered by Decision Theme (Clear prose cards with Fact vs Inference separation)
     lines += [
-        f"## {sec_num}. What Knowledge Is New vs. Pre-Existing",
+        "## Key Findings by Decision Theme",
+        "",
+        "*Ordered by decision importance. Each finding explicitly separates directly verified facts or accounting from conditional model/policy inferences to prevent confidence from leaking across reasoning steps. Full derivations, quantitative tables, update logs, and literature hits live in each claim's standalone Evidence Packet (`evidence_packets/<ID>.md`).*",
+        "",
+    ]
+    by_theme: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
+    for cid in active_ids:
+        by_theme[str(claims[cid].get("theme", "General"))].append((cid, claims[cid]))
+
+    for theme, group in by_theme.items():
+        lines += [f"### {theme}", ""]
+        _emit_anchor(f"theme:{theme}")
+        for cid, c in group:
+            badge = ORIGIN_BADGES.get(str(c.get("origin_tag", "")), "")
+            tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
+            cred_suffix = f" · Credence: {c['credence_band']}" if c.get("credence_band") else ""
+            open_cr = [
+                cr
+                for cr in _critiques_for_target(ledger, cid)
+                if str(cr.get("status", "open")).lower() in _UNRESOLVED_CRITIQUE_STATUSES
+            ]
+            lines.append(f"#### {cid} {badge} — {tier}{cred_suffix}")
+            lines.append("")
+            lines.append(f"{c['claim']}")
+            lines.append("")
+            if c.get("verified_observation") or c.get("conditional_inference"):
+                if c.get("verified_observation"):
+                    lines.append(f"- **Primary Data / Verified Anchor:** {c['verified_observation']}")
+                if c.get("conditional_inference"):
+                    lines.append(f"- **Model / Policy Inference & Limits:** {c['conditional_inference']}")
+            else:
+                basis_parts = []
+                if c.get("range_summary"):
+                    basis_parts.append(str(c["range_summary"]))
+                if c.get("how_achieved"):
+                    basis_parts.append(f"*(How achieved: {c['how_achieved']})*")
+                if basis_parts:
+                    lines.append(f"- **Key Numbers & Basis:** {' '.join(basis_parts)}")
+
+            limit_parts = []
+            if c.get("key_caveat") and not c.get("conditional_inference"):
+                limit_parts.append(str(c["key_caveat"]))
+            flip = c.get("reopen_or_flip_trigger") or c.get("what_would_flip_it")
+            if flip:
+                limit_parts.append(f"**What would flip this:** {flip}")
+            if open_cr:
+                cr_ids = ", ".join(f"{cr['critique_id']} ({cr.get('status')})" for cr in open_cr)
+                limit_parts.append(f"**Open audits:** {cr_ids} (Appendix B).")
+            if limit_parts:
+                lines.append(f"- **Caveats & Flip Trigger:** {' '.join(limit_parts)}")
+
+            impact_txt = str(c.get("why_it_matters") or "See Evidence Packet.")
+            lines.append(
+                f"- **Why It Matters:** {impact_txt} "
+                f"([Evidence Packet {cid}](evidence_packets/{cid}.md))"
+            )
+            lines.append("")
+            _emit_anchor(f"claim:{cid}")
+        _emit_anchor(f"after_theme:{theme}")
+
+    _emit_anchor("after_claims")
+
+    # 5. Do-Not-Regress Log (Important negative guardrails stay in main body!)
+    if retired_ids:
+        lines += [
+            "## Overturned & Retracted Claims (Do-Not-Regress Log)",
+            "",
+            "*Retained permanently so future waves never re-introduce overturned conclusions — while documenting explicit reopen triggers if new primary data changes our credence.*",
+            "",
+            "| ID | Prior Claim | Why Overturned | What Would Reopen It |",
+            "| --- | --- | --- | --- |",
+        ]
+        for cid in retired_ids:
+            c = claims[cid]
+            st = f"Superseded by {c['superseded_by']}" if c.get("superseded_by") else "Retracted"
+            cred = f" ({c['credence_band']})" if c.get("credence_band") else ""
+            why_bad = _md_cell(
+                f"**{st}{cred}:** "
+                + str(c.get("retraction_or_supersession_reason") or c.get("key_caveat") or "See packet")
+            )
+            reopen = _md_cell(
+                c.get("reopen_or_flip_trigger")
+                or c.get("what_would_flip_it")
+                or "New primary empirical data refuting the overturn basis."
+            )
+            lines.append(
+                f"| [{cid}](evidence_packets/{cid}.md) | {_md_cell(c['claim'])} | {why_bad} | {reopen} |"
+            )
+        lines.append("")
+
+    # 6. Pending Waves & Top Working-Group Decisions
+    if narrative.get("roadmap_and_questions"):
+        lines += [
+            "## What Happens Next: Pending Studies & Key Decisions",
+            "",
+            str(narrative["roadmap_and_questions"]).strip(),
+            "",
+        ]
+
+    # === TECHNICAL APPENDICES (Cleanly separated for deep verification) ===
+
+    # Appendix A: Complete Claim-by-Claim Matrix (What Is New vs. Pre-Existing)
+    lines += [
+        "## Appendix A. Complete Claim Index — What Is New vs. Pre-Existing",
         "",
         "| ID | Origin & Confidence | Headline Finding | Why It Matters |",
         "| --- | --- | --- | --- |",
@@ -550,164 +665,63 @@ def _render_master_brief(
             for item in pre_existing:
                 lines.append(f"- {item}")
             lines.append("")
+    _emit_anchor("appendix_a")
 
-    _emit_anchor("after_new_vs_preexisting")
-
-    if unanchored_figs:
-        sec_num += 1
-        lines += [f"## {sec_num}. Synthesis Figures", ""]
-        for num, fig in unanchored_figs:
-            lines.extend(_render_figure_block(num, fig))
-            emitted_fig_nums.add(num)
-
-    # Clean, airy 4-bullet Claim Evaluation Cards (deep derivations & RAG live in Evidence Packets)
-    sec_num += 1
-    lines += [
-        f"## {sec_num}. Claim Evaluation Cards (Grouped by Decision Theme)",
-        "",
-        "*Each card summarizes the claim, quantitative basis, caveats, and decision impact. Full step-by-step derivation chains, pseudo-Bayesian update logs, quantitative tables, and 588-paper corpus citations live in each claim's standalone Evidence Packet (`evidence_packets/<ID>.md`).*",
-        "",
-    ]
-    by_theme: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
-    for cid in active_ids:
-        by_theme[str(claims[cid].get("theme", "General"))].append((cid, claims[cid]))
-
-    for theme, group in by_theme.items():
-        lines += [f"### {theme}", ""]
-        _emit_anchor(f"theme:{theme}")
-        for cid, c in group:
-            badge = ORIGIN_BADGES.get(str(c.get("origin_tag", "")), "")
-            tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
-            cred_suffix = f" · Credence: {c['credence_band']}" if c.get("credence_band") else ""
-            open_cr = [
-                cr
-                for cr in _critiques_for_target(ledger, cid)
-                if str(cr.get("status", "open")).lower() in _UNRESOLVED_CRITIQUE_STATUSES
-            ]
-            lines.append(f"#### {cid} {badge} — {tier}{cred_suffix}")
-            lines.append("")
-            lines.append(f"**Claim:** {c['claim']}")
-            lines.append("")
-            basis_parts = []
-            if c.get("range_summary"):
-                basis_parts.append(str(c["range_summary"]))
-            if c.get("how_achieved"):
-                basis_parts.append(f"*(How achieved: {c['how_achieved']})*")
-            if basis_parts:
-                lines.append(f"- **Key Numbers & Basis:** {' '.join(basis_parts)}")
-
-            limit_parts = []
-            if c.get("key_caveat"):
-                limit_parts.append(str(c["key_caveat"]))
-            flip = c.get("reopen_or_flip_trigger") or c.get("what_would_flip_it")
-            if flip:
-                limit_parts.append(f"**What would flip this:** {flip}")
-            if open_cr:
-                cr_ids = ", ".join(f"`{cr['critique_id']}` ({cr.get('status')})" for cr in open_cr)
-                limit_parts.append(f"**Open critiques:** {cr_ids} — see Section 4 & Packet.")
-            if limit_parts:
-                lines.append(f"- **Limits & Critiques:** {' '.join(limit_parts)}")
-
-            impact_txt = str(c.get("why_it_matters") or "See Evidence Packet.")
-            lines.append(
-                f"- **Decision Impact & Full Dossier:** {impact_txt} "
-                f"([Evidence Packet {cid}](evidence_packets/{cid}.md))"
-            )
-            lines.append("")
-            _emit_anchor(f"claim:{cid}")
-        _emit_anchor(f"after_theme:{theme}")
-
-    _emit_anchor("after_claims")
-
-    leftover_figs = [(num, fig) for num, fig in numbered_figs if num not in emitted_fig_nums]
-    if leftover_figs:
-        sec_num += 1
-        lines += [f"## {sec_num}. Additional Synthesis Figures", ""]
-        for num, fig in leftover_figs:
-            lines.extend(_render_figure_block(num, fig))
-            emitted_fig_nums.add(num)
-
-    # Compact 4-column Do-Not-Regress Log
-    if retired_ids:
-        sec_num += 1
-        lines += [
-            f"## {sec_num}. Refuted & Superseded Claims (Do-Not-Regress Log)",
-            "",
-            "*Retained permanently so future waves never re-introduce overturned claims — with explicit reopen triggers if new primary data changes our assessment.*",
-            "",
-            "| ID | Overturned Claim | Why Overturned | What Would Reopen It |",
-            "| --- | --- | --- | --- |",
-        ]
-        for cid in retired_ids:
-            c = claims[cid]
-            st = f"Superseded by `{c['superseded_by']}`" if c.get("superseded_by") else "Retracted"
-            cred = f" ({c['credence_band']})" if c.get("credence_band") else ""
-            why_bad = _md_cell(
-                f"**{st}{cred}:** "
-                + str(c.get("retraction_or_supersession_reason") or c.get("key_caveat") or "See packet")
-            )
-            reopen = _md_cell(
-                c.get("reopen_or_flip_trigger")
-                or c.get("what_would_flip_it")
-                or "New primary empirical data refuting the overturn basis."
-            )
-            lines.append(
-                f"| [{cid}](evidence_packets/{cid}.md) | {_md_cell(c['claim'])} | {why_bad} | {reopen} |"
-            )
-        lines.append("")
-
-    # Compact 4-column Open Critiques table
+    # Appendix B: Open Multi-Model Critiques, Logical-Link Findings & Priority Research Gaps
     open_all = [
         cr
         for cr in critiques.values()
         if str(cr.get("status", "open")).lower() in _UNRESOLVED_CRITIQUE_STATUSES
     ]
-    if open_all:
-        sec_num += 1
-        lines += [
-            f"## {sec_num}. Open Critiques, Contradictions & Unresolved Dissents",
-            "",
-            "| ID & Status | Targets | Severity | Finding |",
-            "| --- | --- | --- | --- |",
-        ]
-        for cr in sorted(open_all, key=lambda x: str(x.get("critique_id", ""))):
-            tgs = ", ".join(cr.get("targets", [])) or "general"
-            if cr.get("link_ref"):
-                tgs += f" ({cr['link_ref']})"
-            id_st = f"`{cr['critique_id']}` ({cr.get('status', 'open')})"
-            lines.append(
-                f"| {_md_cell(id_st)} | {_md_cell(tgs)} | "
-                f"{_md_cell(cr.get('severity', ''))} | {_md_cell(cr.get('summary', ''))} |"
-            )
-        lines.append("")
+    gap_notes = [
+        n
+        for n in notes.values()
+        if str(n.get("kind", "")).lower() in ("gap", "question", "untested_mechanism", "data_need")
+    ]
+    if open_all or gap_notes:
+        lines += ["## Appendix B. Open Critiques, Logical-Link Audits & Research Gaps", ""]
+        if open_all:
+            lines += [
+                "### Open Critiques & Unresolved Dissents",
+                "",
+                "| ID & Status | Targets | Severity | Finding |",
+                "| --- | --- | --- | --- |",
+            ]
+            for cr in sorted(open_all, key=lambda x: str(x.get("critique_id", ""))):
+                tgs = ", ".join(cr.get("targets", [])) or "general"
+                if cr.get("link_ref"):
+                    tgs += f" ({cr['link_ref']})"
+                id_st = f"{cr['critique_id']} ({cr.get('status', 'open')})"
+                lines.append(
+                    f"| {_md_cell(id_st)} | {_md_cell(tgs)} | "
+                    f"{_md_cell(cr.get('severity', ''))} | {_md_cell(cr.get('summary', ''))} |"
+                )
+            lines.append("")
+        if gap_notes:
+            lines += [
+                "### Priority Gaps & Open Questions (Multi-Model Audit)",
+                "",
+                "| Type & Targets | Question / Blind Spot | Suggested Action |",
+                "| --- | --- | --- |",
+            ]
+            for g in sorted(gap_notes, key=lambda x: str(x.get("note_id", ""))):
+                kind = str(g.get("kind", "question")).replace("_", " ").title()
+                tgs = ", ".join(g.get("targets", [])) or "general"
+                qtxt = g.get("text") or g.get("question") or ""
+                act = g.get("suggested_action") or g.get("why_it_matters") or ""
+                lines.append(
+                    f"| **{_md_cell(kind)}** ({_md_cell(tgs)}) | {_md_cell(qtxt)} | {_md_cell(act)} |"
+                )
+            lines.append("")
 
-    if narrative.get("roadmap_and_questions"):
-        sec_num += 1
-        lines += [
-            f"## {sec_num}. Pending Waves, Roadmap & Working-Group Questions",
-            "",
-            str(narrative["roadmap_and_questions"]).strip(),
-            "",
-        ]
-
-    glossary = narrative.get("glossary") or {}
-    if glossary:
-        sec_num += 1
-        lines += [
-            f"## {sec_num}. Glossary & Acronym Key",
-            "",
-            "| Term | Plain-English Meaning |",
-            "| --- | --- |",
-        ]
-        for term, meaning in glossary.items():
-            lines.append(f"| **{_md_cell(term)}** | {_md_cell(meaning)} |")
-        lines.append("")
-
-    # Compact 6-column Appendix A Study Scorecard (fits comfortably in portrait!)
+    # Appendix C: Deterministic Study Validation Scorecard (+ scorecard figure if anchored here)
     if studies_audit:
         lines += [
-            "## Appendix A. Technical Validation & Reproducibility Scorecard",
+            "## Appendix C. Technical Study Validation & Reproducibility Scorecard",
             "",
+        ]
+        _emit_anchor("appendix_scorecard")
+        lines += [
             "| Study (Wave) | Admission | Verify / CSV | ESS / R-hat | Holdout WAPE (Looks) | Open Pivotal |",
             "| --- | --- | --- | --- | --- | --- |",
         ]
@@ -726,6 +740,26 @@ def _render_master_brief(
                 f"| `{_md_cell(sid)}`{wave} | {_md_cell(a.get('study_admission', 'n/a'))} | "
                 f"{v_ok} / {c_ok} | {ess} / {rhat} | {wape} ({looks}) | {piv_s} |"
             )
+        lines.append("")
+
+    # Emit any remaining unplaced figures cleanly before Glossary
+    leftover_figs = [(idx, fig) for idx, fig in enumerate(figures) if idx not in emitted_fig_idxs]
+    if leftover_figs:
+        lines += ["## Additional Synthesis Figures", ""]
+        for idx, fig in leftover_figs:
+            _emit_fig(idx, fig)
+
+    # Appendix D: Glossary & Acronym Key
+    glossary = narrative.get("glossary") or {}
+    if glossary:
+        lines += [
+            "## Appendix D. Glossary & Acronym Key",
+            "",
+            "| Term | Plain-English Meaning |",
+            "| --- | --- |",
+        ]
+        for term, meaning in glossary.items():
+            lines.append(f"| **{_md_cell(term)}** | {_md_cell(meaning)} |")
         lines.append("")
 
     return "\n".join(lines).strip() + "\n"
