@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 from exoskeleton.audit import audit_studies_registry
+from exoskeleton.bundle import build_inspectable_bundle
 from exoskeleton.charts import generate_standard_charts
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.iterate import IterateConfig, run_hybrid_iteration
@@ -16,7 +17,9 @@ from exoskeleton.plan import PlanConfig, run_epistemic_plan
 from exoskeleton.publish import compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, make_openai_embed_fn
 from exoskeleton.review import (
+    PRIMED_REVIEW_LENSES,
     CriticSpec,
+    build_primed_review_prompt,
     format_review_digest,
     merge_critiques_yaml,
     merge_notes_yaml,
@@ -87,15 +90,41 @@ def main(argv: list[str] | None = None) -> int:
     p_rq.add_argument("--openai-embed", action="store_true", help="Fuse OpenAI dense similarity with BM25.")
     p_rq.add_argument("--embed-model", default="text-embedding-3-large", help="Embedding model name.")
 
-    p_rev = sub.add_parser("review", help="Run independent fresh-context multi-LLM critics on a draft.")
-    p_rev.add_argument("draft_path", help="Path to draft Markdown document to critique.")
+    p_rev = sub.add_parser("review", help="Run independent fresh-context multi-LLM critics or emit a primed review lens prompt.")
+    p_rev.add_argument("draft_path", nargs="?", help="Path to draft Markdown document to critique (optional when using --lens --print-prompt).")
     p_rev.add_argument("--context", nargs="*", default=[], help="Optional grounded context files.")
+    p_rev.add_argument(
+        "--lens",
+        choices=sorted(PRIMED_REVIEW_LENSES.keys()),
+        help="Optional non-caging primed review lens (physics_say_do | executive_quarantine | cross_study_logic).",
+    )
+    p_rev.add_argument("--bundle", help="Optional inspectable bundle directory path referenced by --lens.")
+    p_rev.add_argument("--print-prompt", action="store_true", help="Emit the primed review prompt without invoking a model.")
+    p_rev.add_argument("--prompt-out", help="Optional path to write the generated --lens prompt.")
     p_rev.add_argument("--critics", nargs="*", default=[], help="Closed-context specs as provider:role[:model].")
     p_rev.add_argument("--web-critics", nargs="*", default=[], help="Web-enabled specs as provider:role[:model].")
     p_rev.add_argument("--allow-web", action="store_true", help="Also enable web search for --critics.")
     p_rev.add_argument("--critiques-yaml", help="Optional local critiques.yaml to ratchet-append findings into.")
     p_rev.add_argument("--notes-yaml", help="Optional local notes.yaml to ratchet-append gaps & questions into.")
     p_rev.add_argument("--digest-out", help="Optional path to write Markdown review digest.")
+
+    p_bun = sub.add_parser(
+        "bundle",
+        help="Package a clean, runnable, hygiene-audited AI- & colleague-inspectable evidence bundle (+ optional ZIP).",
+    )
+    p_bun.add_argument("ledger_dir", help="Path to local YAML ledger directory.")
+    p_bun.add_argument("out_dir", help="Output bundle directory (recreated cleanly).")
+    p_bun.add_argument("--packet-dir", help="Optional published release directory (brief, evidence_packets/, figures/).")
+    p_bun.add_argument("--studies-audit", help="Optional studies_audit.json (computed automatically from studies.yaml if omitted).")
+    p_bun.add_argument("--extra-audit", nargs="*", default=[], help="Optional extra audit Markdown/JSON files copied into synthesis/audits/.")
+    p_bun.add_argument("--brief-stem", help="Optional brief filename stem inside --packet-dir (auto-detected if omitted).")
+    p_bun.add_argument("--title", default="Scientific Synthesis & Runnable Study Archive", help="Bundle title.")
+    p_bun.add_argument("--version-label", default="v1", help="Version label recorded in MANIFEST.json and READMEs.")
+    p_bun.add_argument("--pending", nargs="*", default=[], help="Optional pending study IDs noted in MANIFEST.json.")
+    p_bun.add_argument("--max-data-file-mb", type=float, default=15.0, help="Maximum individual file size in MB (default: 15.0).")
+    p_bun.add_argument("--study-docx", action="store_true", help="Also compile per-study publication_brief.md into .docx.")
+    p_bun.add_argument("--no-zip", action="store_true", help="Skip creating a .zip archive alongside the bundle folder.")
+    p_bun.add_argument("--zip-out", help="Optional explicit .zip output path (defaults to <out_dir>.zip).")
 
     p_ch = sub.add_parser("charts", help="Render 300-DPI standard + bespoke LLM-authored figures.")
     p_ch.add_argument("out_dir", help="Directory where PNG figures will be written.")
@@ -115,6 +144,11 @@ def main(argv: list[str] | None = None) -> int:
     p_pub.add_argument("--brief-stem", default="READOUT_BRIEF", help="Output filename stem (without extension).")
     p_pub.add_argument("--docx", action="store_true", help="Compile styled Word .docx.")
     p_pub.add_argument("--zip-out", help="Optional path to write verified .zip release bundle.")
+    p_pub.add_argument(
+        "--strict-quarantine",
+        action="store_true",
+        help="Fail loudly if headline claims or brief sections leak modeled policy magnitudes from withheld/blocked studies.",
+    )
 
     p_doc = sub.add_parser("docx", help="Compile any free-form Markdown brief (+ figures) into a styled Word .docx.")
     p_doc.add_argument("md_path", help="Path to Markdown file.")
@@ -223,15 +257,52 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "review":
-        if not args.critics and not args.web_critics:
-            parser.error("review requires at least one entry in --critics or --web-critics")
-        draft_text = Path(args.draft_path).read_text(encoding="utf-8")
+        draft_text = Path(args.draft_path).read_text(encoding="utf-8") if args.draft_path else ""
         ctx_parts = [
             f"--- {Path(cp).name} ---\n{Path(cp).read_text(encoding='utf-8')}" for cp in args.context
         ]
-        context_text = "\n\n".join(ctx_parts) if ctx_parts else "(no extra context files supplied)"
+        context_text = "\n\n".join(ctx_parts) if ctx_parts else ""
+
+        if args.print_prompt or args.prompt_out:
+            if not args.lens:
+                parser.error("--print-prompt / --prompt-out requires --lens")
+            prompt_txt = build_primed_review_prompt(
+                args.lens,
+                draft_text=draft_text,
+                context_text=context_text,
+                bundle_path=args.bundle,
+            )
+            if args.prompt_out:
+                _write_text_creating_parents(args.prompt_out, prompt_txt)
+                print(f"[exoskeleton review] Wrote primed lens prompt ({args.lens}) to {args.prompt_out}", file=sys.stderr)
+            if args.print_prompt or not args.prompt_out:
+                print(prompt_txt)
+            return 0
+
+        if not args.draft_path:
+            parser.error("review requires draft_path unless --lens with --print-prompt/--prompt-out is specified")
+        if not args.critics and not args.web_critics:
+            parser.error("review requires at least one entry in --critics or --web-critics (or --lens --print-prompt)")
+        if not context_text:
+            context_text = "(no extra context files supplied)"
         specs = _parse_critic_specs(args.critics, allow_web=bool(args.allow_web), start_idx=1)
         specs += _parse_critic_specs(args.web_critics, allow_web=True, start_idx=len(specs) + 1)
+        if args.lens:
+            lens_instr = PRIMED_REVIEW_LENSES[args.lens]["priming_guidance"]
+            if args.bundle:
+                lens_instr += f"\nInspectable bundle path: {args.bundle}"
+            specs = [
+                CriticSpec(
+                    name=s.name,
+                    provider=s.provider,
+                    role=args.lens if s.role == "contrarian" else s.role,
+                    model=s.model,
+                    instructions=s.instructions or lens_instr,
+                    allow_web=s.allow_web,
+                    timeout_s=s.timeout_s,
+                )
+                for s in specs
+            ]
         results = run_blind_review_panel(draft_text, context_text, specs)
         digest = format_review_digest(results)
         if args.critiques_yaml:
@@ -246,6 +317,25 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(digest)
         return 0 if all(r.ok for r in results) else 1
+
+    if args.command == "bundle":
+        summary = build_inspectable_bundle(
+            args.ledger_dir,
+            args.out_dir,
+            packet_dir=args.packet_dir,
+            studies_audit_path=args.studies_audit,
+            extra_audit_files=args.extra_audit,
+            brief_stem=args.brief_stem,
+            bundle_title=args.title,
+            version_label=args.version_label,
+            pending_studies=args.pending,
+            max_data_file_mb=args.max_data_file_mb,
+            build_study_docx=bool(args.study_docx),
+            zip_output=not bool(args.no_zip),
+            zip_path=args.zip_out,
+        )
+        print(json.dumps(summary, indent=2))
+        return 0
 
     if args.command == "charts":
         aud = (
@@ -276,6 +366,7 @@ def main(argv: list[str] | None = None) -> int:
             brief_stem=args.brief_stem,
             build_docx=args.docx,
             zip_out=args.zip_out,
+            strict_quarantine=args.strict_quarantine,
         )
         print(json.dumps(summary, indent=2))
         return 0

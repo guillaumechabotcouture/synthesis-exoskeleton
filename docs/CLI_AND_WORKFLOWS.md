@@ -90,12 +90,15 @@ exoskeleton iterate <ledger_dir> <studies_root> <out_dir> \
   [--apply]
 ```
 
-### `exoskeleton review`
-Runs independent fresh-context multi-LLM critics in parallel isolated temporary directories, separating concrete defect critiques (`critiques.yaml`) from open questions/blind spots (`notes.yaml`).
+### `exoskeleton review` (`exo review`)
+Runs independent fresh-context multi-LLM critics in parallel isolated temporary directories, separating concrete defect critiques (`critiques.yaml`) from open questions/blind spots (`notes.yaml`), or emits a non-caging primed review prompt via `--lens`.
 
 ```bash
-exoskeleton review <draft.md> \
+exoskeleton review [<draft.md>] \
   [--context <file1> <file2> ...] \
+  [--lens physics_say_do|executive_quarantine|cross_study_logic] \
+  [--bundle <inspectable_bundle_dir>] \
+  [--print-prompt] [--prompt-out <prompt.md>] \
   [--critics <provider:role[:model]> ...] \
   [--web-critics <provider:role[:model]> ...] \
   [--allow-web] \
@@ -110,6 +113,28 @@ Built-in critic roles (`ROLE_PROMPTS` in `review.py`):
 - `evidence_skeptic` — empirical skeptic checking over-extrapolations and omitted caveats.
 - `contrarian` — structural/mechanistic contrarian testing transportability and internal contradictions.
 - `literature_scout` — pair with `--web-critics` to cross-check recent trials/surveillance with live web search (`--tools=WebSearch,WebFetch` on Claude, `--search` on Codex) and verbatim URLs/DOIs/PMIDs.
+
+Non-caging primed review lenses (`PRIMED_REVIEW_LENSES` in `review.py`, usable with `--lens` or as critic roles):
+- `physics_say_do` — execution-capable physics, numerics & say–do auditor (burn-in/`dt` stationarity, prior–posterior shifts & fixed constants, design-memo vs. engine-code conformance, attribution vs. observation-layer misses, plus open-ended red-flag hunting).
+- `executive_quarantine` — skeptical executive reader & quarantine auditor (plain-language clarity, honest `human` vs. `ai_agent` labels, clickable provenance, zero leakage of withheld/blocked ICERs into policy headlines).
+- `cross_study_logic` — cross-study synthesis, physics-comparison & gap critic (sibling-study anomalies/contradictions, separating *in-silico modelable* next experiments from *empirical field-data gaps*, and missed high-value insights/figures).
+
+### `exoskeleton bundle` (`exo bundle`)
+Packages a self-contained, runnable, fail-closed hygiene-audited evidence bundle (`MANIFEST.json`, `AI_README.md` with honest human vs. AI provenance counts, `REPRODUCE.md`, `synthesis/`, and `studies/<study_id>/` including pure model code, outputs, audit JSONs, and safe non-sealed training data from `data_collected/` or `data/`). Strictly excludes secrets, sealed holdouts/redacted paths (`holdouts.csv`, `*rct_holdout*`, `raw_archives`, `local_redacted`, `withhold*`), caches (`__pycache__`, `.git`, `.pyc`, `.npz`, `.pkl`), oversized files (`> --max-data-file-mb`, default 15 MB), and sanitizes absolute local home paths.
+
+```bash
+exo bundle <ledger_dir> <out_dir> \
+  [--packet-dir <published_release_dir>] \
+  [--studies-audit <studies_audit.json>] \
+  [--extra-audit <digest.md> ...] \
+  [--brief-stem READOUT_BRIEF] \
+  [--title "Scientific Synthesis & Runnable Study Archive"] \
+  [--version-label v1] \
+  [--pending <study_id> ...] \
+  [--max-data-file-mb 15.0] \
+  [--study-docx] \
+  [--no-zip | --zip-out <bundle.zip>]
+```
 
 ### `exoskeleton plan`
 Runs the 3-stage **Epistemic Planner → Live Public-Data Resolver → Cross-Family Skeptic** loop over the audited ledger and modeling diagnostics. Separates every unresolved uncertainty into three mutually exclusive buckets — **Existing Public-Data Lookups** (resolved live before proposing new work), **Modelable *In Silico* Experiments** (requiring `why_modelable`, `<=3-4` levers, real status-quo comparator, and `decision_flipped`), and **Non-Modelable Real-World Measurements** (requiring `why_non_modelable` identifiability receipts and numeric `decision_gate`) — writing `next_steps.yaml`, `RESEARCH_ROADMAP.md`, and `plan_trace.json`.
@@ -236,10 +261,13 @@ All major entrypoints are re-exported directly from `exoskeleton`:
 
 ```python
 from exoskeleton import (
+    PRIMED_REVIEW_LENSES,
     CriticSpec,
     HybridRAG,
     IterateConfig,
     audit_studies_registry,
+    build_inspectable_bundle,
+    build_primed_review_prompt,
     compile_docx,
     diff_snapshots,
     export_snapshot,

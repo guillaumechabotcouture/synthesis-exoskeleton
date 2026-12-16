@@ -33,6 +33,7 @@ dev = [
 
 [project.scripts]
 exoskeleton = "exoskeleton.cli:main"
+exo = "exoskeleton.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -16,9 +16,9 @@ Frontier LLMs are strong scientific reasoners, yet chaining AI summaries across 
 2. **Deterministic Audit & Incremental RAG (`audit.py`, `rag.py`):** Programmatically audits raw study outputs (`scenarios.csv` NaN/Inf/CrI checks, holdout seals, governance metrics — preserving `None` for unknowns) alongside a ligature-normalized SQLite FTS5 + optional SHA-256 cached dense RRF RAG index over local full-text corpora.
 3. **Empirically Validated Multi-LLM Verification & Epistemic Planning (`iterate.py`, `review.py`, `plan.py`):**
    - **`exoskeleton iterate` (Hybrid C+D):** Cross-provider closed-context Triage → Parallel Read-Only Micro-Investigators + Wild-Card Code Bug Hunter → Structured Claim-Level YAML Patching with deterministic receipt-drop checks → Fresh Read-Only Anti-Failure-Funnel Gatekeeper.
-   - **`exoskeleton review`:** Independent fresh-context critics (`logic_auditor`, `quantitative_auditor`, `evidence_skeptic`, `contrarian`, and enforced live-web `literature_scout`) that ratchet findings into `critiques.yaml` and open questions into `notes.yaml`.
-   - **`exoskeleton plan`:** 3-stage **Epistemic Planner → Live Public-Data Resolver → Cross-Family Skeptic** that converts modeling diagnostics (holdout failures, structural sign-flips, EVPI, code bugs) into a triaged Research Action Roadmap separating **Existing Public-Data Lookups** (resolved live), **Modelable *In Silico* Experiments**, and **Non-Modelable Real-World Measurements** (`next_steps.yaml` + `RESEARCH_ROADMAP.md`).
-4. **Publishing & Snapshot Diffs (`charts.py`, `publish.py`, `diff.py`):** Renders 300-DPI standard + bespoke LLM-authored figures, packages free-form Markdown briefs (`--brief-md`) + standalone 4-Axis Evidence Packets + styled Word `.docx` + verified `.zip` bundles, and emits concise snapshot diffs.
+   - **`exoskeleton review` (`exo review`):** Independent fresh-context critics (`logic_auditor`, `quantitative_auditor`, `evidence_skeptic`, `contrarian`, live-web `literature_scout`) plus 3 non-caging primed review lenses (`physics_say_do`, `executive_quarantine`, `cross_study_logic`) that ratchet findings into `critiques.yaml` and open questions into `notes.yaml`.
+   - **`exoskeleton plan`:** 3-stage **Epistemic Planner → Live Public-Data Resolver → Cross-Family Skeptic** that converts modeling diagnostics (holdout failures, `parameter_health` anomalies, human critiques, structural sign-flips, EVPI, code bugs) into a triaged Research Action Roadmap separating **Existing Public-Data Lookups** (resolved live), **Modelable *In Silico* Experiments**, and **Non-Modelable Real-World Measurements** (`next_steps.yaml` + `RESEARCH_ROADMAP.md`).
+4. **Publishing, Runnable Bundles & Snapshot Diffs (`charts.py`, `publish.py`, `bundle.py`, `diff.py`):** Renders 300-DPI standard + bespoke LLM-authored figures, packages free-form Markdown briefs (`--brief-md`) + standalone 4-Axis Evidence Packets + styled Word `.docx` + verified `.zip` bundles, builds hygiene-audited runnable AI-inspectable archives (`exo bundle` with `MANIFEST.json`, `AI_README.md`, `REPRODUCE.md`, and safe non-sealed study data), and emits concise snapshot diffs.
 
 ```mermaid
 flowchart LR
@@ -101,7 +101,16 @@ exoskeleton publish /path/to/ledger /path/to/releases/v2 \
   --docx \
   --zip-out /path/to/releases/Release_Packet_v2.zip
 
-# 7. Snapshot & diff releases deterministically
+# 7. Package a runnable, hygiene-audited AI/colleague-inspectable bundle (+ optional ZIP)
+exo bundle /path/to/ledger /path/to/releases/Inspectable_Bundle_v2 \
+  --packet-dir /path/to/releases/v2 \
+  --studies-audit /path/to/derived/studies_audit.json \
+  --version-label v2
+
+# Emit a non-caging fresh-context review prompt for one of the 3 primed lenses
+exo review --lens physics_say_do --bundle /path/to/releases/Inspectable_Bundle_v2 --print-prompt
+
+# 8. Snapshot & diff releases deterministically
 exoskeleton validate /path/to/ledger --studies-audit /path/to/derived/studies_audit.json --snapshot-out /path/to/snapshots/v2.json
 exoskeleton diff /path/to/snapshots/v1.json /path/to/snapshots/v2.json
 ```
@@ -130,8 +139,9 @@ synthesis-exoskeleton/
 │   ├── plan.py                 # 3-stage epistemic triage: public-data lookups vs. in silico vs. real measurements
 │   ├── charts.py               # Reusable 300-DPI standard + custom figure runner
 │   ├── publish.py              # Master Brief, 4-Axis Evidence Packets, styled DOCX & ZIP
+│   ├── bundle.py               # Runnable, hygiene-audited AI- & colleague-inspectable bundle packager
 │   ├── diff.py                 # Human-readable diff between release snapshots
-│   └── cli.py                  # CLI entrypoint (`exoskeleton`)
+│   └── cli.py                  # CLI entrypoint (`exoskeleton` / `exo`)
 └── tests/
     ├── test_exoskeleton.py     # Purely synthetic core unit & regression tests
     └── test_iterate.py         # Purely synthetic Hybrid C+D loop & gatekeeper tests

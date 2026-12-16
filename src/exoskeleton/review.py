@@ -72,6 +72,81 @@ ROLE_PROMPTS: dict[str, str] = {
     ),
 }
 
+PRIMED_REVIEW_LENSES: dict[str, dict[str, str]] = {
+    "physics_say_do": {
+        "title": "Execution-Capable Physics, Numerics & Say-Do Auditor",
+        "default_mode": "execution_capable",
+        "summary": (
+            "Audits model physics, numerical stationarity, prior-posterior shifts, fixed constants, "
+            "design-memo vs. engine-code conformance, and attribution vs. observation-layer misses."
+        ),
+        "priming_guidance": (
+            "Act as an independent, execution-capable model physics, numerics, and say-do auditor. "
+            "Treat the starting leads below as high-value entry points — NOT a rigid checklist. "
+            "You have full freedom to follow the code, calibration telemetry, and data wherever they lead "
+            "and surface any unpredicted numerical, structural, or conceptual red flags:\n"
+            "1. Burn-in equilibrium, `dt` / time-step sensitivity, mass/flow conservation, and stationarity checks "
+            "(verify whether executable engine code actually checks and achieves stationarity rather than assuming it).\n"
+            "2. Prior-posterior tension (large `z_shift`, posterior medians outside prior 95% CIs, prior-wall pileup) "
+            "and fixed constants / stage-1 parameters whose uncertainty or structural assumptions are silently dropped.\n"
+            "3. Say-do conformance between design memos, governance appendices, reports, and the actual engine / "
+            "reproduction code (`model/engine.py`, `model/reproduce.py`) — flag silent shortcuts, post-freeze patches, "
+            "or mismatched denominators between treated pools and billed costs.\n"
+            "4. Causal attribution vs. prior or observation-process / reporting-layer misses (check whether a model "
+            "absorbs reporting shocks or baseline drift into an intervention mechanism).\n"
+            "5. Open-ended red-flag hunting: report any unexpected bug, identifiability pathology, or fragile assumption "
+            "you uncover even if it falls outside items 1-4."
+        ),
+    },
+    "executive_quarantine": {
+        "title": "Skeptical Executive Reader & Quarantine Auditor",
+        "default_mode": "closed_context",
+        "summary": (
+            "Audits plain-language executive clarity, contextualized prose, honest human vs. AI provenance "
+            "labels, clickable traceability, and strict quarantine of failed-validation/withheld magnitudes."
+        ),
+        "priming_guidance": (
+            "Act as a sharp, skeptical executive decision-maker and epistemic quarantine auditor. "
+            "Treat the leads below as starting points — NOT a rigid checklist — and call out anything "
+            "that would mislead a busy senior stakeholder or undermine decision trust:\n"
+            "1. Plain-language clarity & contextualized prose: can a non-modeler immediately understand what is "
+            "settled, what is conditional, what changed, and under what conditions a decision flips — without jargon?\n"
+            "2. Honest `human` vs. `ai_agent` labeling: verify that automated/multi-model critiques and notes are "
+            "never presented under misleading 'Human Reviewer' or 'Human Expert' headings when no human logged them.\n"
+            "3. Clickable & auditable provenance: check that headline numbers trace cleanly to primary facts, "
+            "Evidence Packets, or study artifacts without confidence laundering across reasoning hops.\n"
+            "4. Strict quarantine hygiene: verify zero leakage of failed-validation, `exploratory_withheld`, or "
+            "`pivotal_blocked` ICERs/policy numbers into headline findings, executive summaries, or settled policy tables "
+            "(all such numbers must sit exclusively under explicit 'Quarantined Diagnostics — Do Not Cite for Policy' framing).\n"
+            "5. Open-ended executive critique: flag any unaddressed implementation bottleneck, missing trade-off, "
+            "overstated certainty, or framing blind spot you notice."
+        ),
+    },
+    "cross_study_logic": {
+        "title": "Cross-Study Synthesis, Physics-Comparison & Gap Critic",
+        "default_mode": "inspectable_bundle",
+        "summary": (
+            "Hunts for cross-study contradictions and single-study physics anomalies revealed by sibling "
+            "comparisons, separates in-silico modelable work from field-data gaps, and proposes missed insights."
+        ),
+        "priming_guidance": (
+            "Act as a cross-study scientific synthesis critic and research strategist. "
+            "Treat the leads below as starting points — NOT a rigid checklist — and prioritize high-leverage "
+            "patterns that only become visible when comparing sibling studies side by side:\n"
+            "1. Cross-study contradictions & sibling physics anomalies: compare parameterizations, baseline rates, "
+            "horizon/denominator conventions, and `parameter_health` telemetry across studies to expose single-study "
+            "anomalies or >3x policy/ICER divergences that look innocuous in isolation.\n"
+            "2. Epistemic triage of next steps: sharply separate questions that are *in-silico modelable now* "
+            "(inputs bounded by primary data; gap is dynamics, budget coupling, or fixable code) from *empirical "
+            "field-data gaps* (identifiability walls or missing local measurements that no simulation can settle).\n"
+            "3. Missed high-value insights & figures: propose any cross-cutting takeaway, synthesis comparison, "
+            "or high-signal visual figure that the current brief overlooks.\n"
+            "4. Open-ended big-picture critique: challenge whether the portfolio is asking the right decision "
+            "questions or anchoring too narrowly on one intervention framing."
+        ),
+    },
+}
+
 _VALID_QUESTION_KINDS = {"gap", "question", "untested_mechanism", "data_need"}
 _VALID_RESOLVABILITY = {"existing_data_lookup", "in_silico_experiment", "empirical_measurement"}
 
@@ -102,15 +177,80 @@ class CriticResult:
     error: str | None = None
 
 
+def build_primed_review_prompt(
+    lens_name: str,
+    *,
+    draft_text: str = "",
+    context_text: str = "",
+    bundle_path: Path | str | None = None,
+    extra_instructions: str = "",
+    structured_json: bool = False,
+) -> str:
+    """Build a lightweight, non-caging fresh-context review prompt for one of `PRIMED_REVIEW_LENSES`."""
+    key = str(lens_name or "").strip().lower()
+    if key not in PRIMED_REVIEW_LENSES:
+        valid = ", ".join(sorted(PRIMED_REVIEW_LENSES))
+        raise ValueError(f"Unknown primed review lens '{lens_name}'. Choose from: {valid}")
+
+    spec = PRIMED_REVIEW_LENSES[key]
+    sections: list[str] = [
+        f"# Fresh-Context Review Brief — {spec['title']} (`{key}`)",
+        "",
+        spec["priming_guidance"],
+    ]
+
+    if bundle_path is not None:
+        sections += [
+            "",
+            "## Inspectable Workspace / Bundle",
+            f"Inspect artifacts under `{bundle_path}`. Start with `AI_README.md`, `MANIFEST.json`, "
+            "`REPRODUCE.md`, and `synthesis/` before diving into individual `studies/<study_id>/` directories.",
+        ]
+
+    if extra_instructions.strip():
+        sections += ["", "## Additional Focus", extra_instructions.strip()]
+
+    if structured_json:
+        sections += [
+            "",
+            "Return ONLY a JSON object inside a ```json fenced block with schema:",
+            '{ "overall_reflection": "...", "findings": [{"severity": "pivotal"|"non_pivotal", '
+            '"targets": [...], "link_ref": "...", "summary": "...", "evidence_basis": "...", '
+            '"suggested_fix": "..."}], "gaps_and_questions": [{"targets": [...], '
+            '"kind": "gap"|"question"|"untested_mechanism"|"data_need", '
+            '"resolvability": "existing_data_lookup"|"in_silico_experiment"|"empirical_measurement", '
+            '"question": "...", "why_it_matters": "...", "suggested_action": "..."}] }',
+        ]
+    else:
+        sections += [
+            "",
+            "## Reporting Guidance (Open-Ended, Non-Caging)",
+            "- Lead with your highest-impact unexpected catches or structural reflections.",
+            "- Ground every concrete defect in an exact file path, line/table reference, metric, or ID (`evidence_basis`).",
+            "- Distinguish `pivotal` (changes a decision, ranking, or confidence tier) from `non_pivotal` issues, "
+            "and separate concrete fixes from open empirical/modeling questions.",
+        ]
+
+    if context_text.strip():
+        sections += ["", "=== GROUNDED CONTEXT ===", context_text.strip()]
+    if draft_text.strip():
+        sections += ["", "=== DRAFT TO REVIEW ===", draft_text.strip()]
+
+    return "\n".join(sections).strip() + "\n"
+
+
 def build_critic_prompt(
     draft_text: str,
     context_text: str,
     critic: CriticSpec,
 ) -> str:
     """Build an isolated, self-contained critique prompt (with optional web & link guidance)."""
-    role_guidance = critic.instructions or ROLE_PROMPTS.get(
-        critic.role,
-        f"Act as an independent scientific reviewer focusing on: {critic.role}.",
+    lens_guidance = PRIMED_REVIEW_LENSES.get(critic.role, {}).get("priming_guidance")
+    role_guidance = (
+        critic.instructions
+        or ROLE_PROMPTS.get(critic.role)
+        or lens_guidance
+        or f"Act as an independent scientific reviewer focusing on: {critic.role}."
     )
     if critic.allow_web:
         web_guidance = (
@@ -454,6 +594,7 @@ def run_blind_review_panel(
                 item: dict[str, Any] = {
                     "critique_id": f"CR-{spec.provider}-{sig}",
                     "author": spec.name,
+                    "author_type": "ai_agent",
                     "provider": spec.provider,
                     "model": spec.model,
                     "role": spec.role,
@@ -483,6 +624,7 @@ def run_blind_review_panel(
                 gap_entry: dict[str, Any] = {
                     "note_id": f"Q-{spec.provider}-{qsig}",
                     "author": spec.name,
+                    "author_type": "ai_agent",
                     "provider": spec.provider,
                     "role": spec.role,
                     "kind": kind,

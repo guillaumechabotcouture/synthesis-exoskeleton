@@ -902,6 +902,7 @@ def _build_patched_ledger_in_memory(
         rec: dict[str, Any] = {
             "critique_id": crid,
             "author": author_tag,
+            "author_type": "ai_agent",
             "severity": sev,
             "status": status,
             "targets": targets,
@@ -933,6 +934,7 @@ def _build_patched_ledger_in_memory(
         rec = {
             "note_id": nid,
             "author": author_tag,
+            "author_type": "ai_agent",
             "date": _dt.date.today().isoformat(),
             "kind": kind,
             "targets": targets,

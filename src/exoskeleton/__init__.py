@@ -1,6 +1,16 @@
 """Synthesis Exoskeleton — minimal, domain-agnostic core."""
 
-from exoskeleton.audit import audit_studies_registry, audit_study_dir
+from exoskeleton.audit import (
+    audit_quarantine_compliance,
+    audit_studies_registry,
+    audit_study,
+    audit_study_dir,
+    check_markdown_quarantine_leaks,
+    extract_parameter_health,
+    is_claim_quarantined,
+    is_study_quarantined,
+)
+from exoskeleton.bundle import audit_bundle_hygiene, build_inspectable_bundle
 from exoskeleton.charts import (
     generate_standard_charts,
     plot_interval_comparison,
@@ -18,7 +28,7 @@ from exoskeleton.iterate import (
     resolve_final_patch_plan,
     run_hybrid_iteration,
 )
-from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
+from exoskeleton.ledger import classify_author_type, export_snapshot, load_ledger, validate_ledger
 from exoskeleton.plan import (
     PlanConfig,
     PlanResult,
@@ -31,9 +41,11 @@ from exoskeleton.plan import (
 from exoskeleton.publish import build_release_zip, compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, chunk_text, make_openai_embed_fn, normalize_ligatures
 from exoskeleton.review import (
+    PRIMED_REVIEW_LENSES,
     CriticResult,
     CriticSpec,
     build_critic_prompt,
+    build_primed_review_prompt,
     extract_findings,
     extract_overall_reflection,
     extract_review_payload,
@@ -50,29 +62,40 @@ __all__ = [
     "HybridRAG",
     "IterateConfig",
     "IterateResult",
+    "PRIMED_REVIEW_LENSES",
     "PlanConfig",
     "PlanResult",
     "PlanStageCall",
     "StageCall",
     "apply_patch_plan_to_ledger",
+    "audit_bundle_hygiene",
+    "audit_quarantine_compliance",
     "audit_studies_registry",
+    "audit_study",
     "audit_study_dir",
     "build_critic_prompt",
+    "build_inspectable_bundle",
     "build_plan_cli_command",
+    "build_primed_review_prompt",
     "build_release_zip",
+    "check_markdown_quarantine_leaks",
     "chunk_text",
+    "classify_author_type",
     "collect_evidence_receipts",
     "compile_docx",
     "diff_snapshots",
     "export_snapshot",
     "extract_findings",
     "extract_overall_reflection",
+    "extract_parameter_health",
     "extract_review_payload",
     "find_dropped_receipts",
     "format_diff_markdown",
     "format_review_digest",
     "format_roadmap_markdown",
     "generate_standard_charts",
+    "is_claim_quarantined",
+    "is_study_quarantined",
     "load_ledger",
     "make_openai_embed_fn",
     "merge_critiques_yaml",

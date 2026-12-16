@@ -47,8 +47,9 @@ from typing import Any, Callable
 
 import yaml
 
+from exoskeleton.audit import is_study_quarantined
 from exoskeleton.iterate import extract_json_object
-from exoskeleton.ledger import load_ledger, validate_ledger
+from exoskeleton.ledger import classify_author_type, load_ledger, validate_ledger
 from exoskeleton.review import _build_clean_env, parse_codex_jsonl
 
 VALID_PRIORITIES = {"P0", "P1", "P2"}
@@ -223,27 +224,80 @@ def _invoke_plan_provider(prompt: str, call: PlanStageCall) -> str:
 
 
 def _compact_studies_audit(studies_audit: dict[str, Any]) -> str:
-    """Summarize per-study diagnostics (holdouts, convergence, tiers, open pivotal counts)."""
+    """Summarize per-study diagnostics (holdouts, convergence, tiers, open pivotal counts, parameter health)."""
     if not studies_audit:
         return "(no studies_audit.json supplied)"
     rows: list[dict[str, Any]] = []
     for sid in sorted(studies_audit):
         a = studies_audit[sid]
-        rows.append(
-            {
-                "study_id": sid,
-                "wave": a.get("wave"),
-                "admission": a.get("study_admission"),
-                "verify_ok": a.get("verify_ok"),
-                "ess": a.get("posterior_ess"),
-                "rhat": a.get("posterior_rhat"),
-                "holdout_wape": a.get("holdout_wape"),
-                "holdout_looks": a.get("holdout_looks"),
-                "open_pivotal": a.get("open_pivotal_count"),
-                "tier_counts": a.get("tier_counts"),
-            }
-        )
+        row: dict[str, Any] = {
+            "study_id": sid,
+            "wave": a.get("wave"),
+            "admission": a.get("study_admission"),
+            "quarantined": is_study_quarantined(a),
+            "verify_ok": a.get("verify_ok"),
+            "ess": a.get("posterior_ess"),
+            "rhat": a.get("posterior_rhat"),
+            "holdout_wape": a.get("holdout_wape"),
+            "holdout_looks": a.get("holdout_looks"),
+            "open_pivotal": a.get("open_pivotal_count"),
+            "tier_counts": a.get("tier_counts"),
+        }
+        if isinstance(a.get("parameter_health"), dict):
+            row["parameter_health"] = a["parameter_health"]
+        rows.append(row)
     return json.dumps(rows, indent=2)
+
+
+def _summarize_physics_and_human_signals(
+    ledger: dict[str, dict[str, dict[str, Any]]],
+    studies_audit: dict[str, Any] | None,
+) -> str:
+    """Extract cross-study `parameter_health` anomalies and explicit human critiques/notes."""
+    lines: list[str] = []
+    if studies_audit:
+        anomalies: list[str] = []
+        for sid in sorted(studies_audit):
+            aud = studies_audit[sid]
+            ph = aud.get("parameter_health") if isinstance(aud.get("parameter_health"), dict) else {}
+            bits: list[str] = []
+            if is_study_quarantined(aud):
+                bits.append(f"admission={aud.get('study_admission')} (quarantined)")
+            t_flags = ph.get("prior_posterior_tension_flags") or []
+            if t_flags:
+                bits.append(f"prior_posterior_tension={t_flags}")
+            if ph.get("calibration_exists") and not ph.get("has_burnin_check"):
+                bits.append("no_burnin_check_in_calibration_json")
+            rhat = ph.get("rhat_max")
+            if rhat is not None and float(rhat) > 1.05:
+                bits.append(f"rhat_max={float(rhat):.3f}")
+            ess = ph.get("ess_min")
+            if ess is not None and float(ess) < 400:
+                bits.append(f"ess_min={float(ess):.0f}")
+            if bits:
+                anomalies.append(f"- `{sid}`: " + "; ".join(bits))
+        if anomalies:
+            lines += ["Cross-Study Parameter & Physics Anomalies:"] + anomalies
+
+    human_items: list[str] = []
+    for crid, cr in sorted((ledger.get("critiques") or {}).items()):
+        if classify_author_type(cr) == "human":
+            tgs = ", ".join(cr.get("targets") or ["general"])
+            human_items.append(
+                f"- [Human Critique `{crid}` · {cr.get('severity', 'non_pivotal')}/{cr.get('status', 'open')} · {tgs}]: "
+                f"{cr.get('summary', '')}"
+            )
+    for nid, n in sorted((ledger.get("notes") or {}).items()):
+        if classify_author_type(n) == "human":
+            tgs = ", ".join(n.get("targets") or ["general"])
+            human_items.append(
+                f"- [Human Note `{nid}` · {n.get('kind', 'note')} · {tgs}]: "
+                f"{n.get('text') or n.get('note') or ''}"
+            )
+    if human_items:
+        lines += ["Priority Human Domain-Expert Critiques & Notes:"] + human_items
+
+    return "\n".join(lines)
 
 
 def _assemble_planning_context(
@@ -261,6 +315,13 @@ def _assemble_planning_context(
             parts.append(f"=== {fname} ===\n{fp.read_text(encoding='utf-8').strip()}")
     if studies_audit:
         parts.append(f"=== studies_audit (compact) ===\n{_compact_studies_audit(studies_audit)}")
+    try:
+        loaded_ledger = load_ledger(ledger_dir)
+    except Exception:
+        loaded_ledger = {}
+    signals = _summarize_physics_and_human_signals(loaded_ledger, studies_audit)
+    if signals:
+        parts.append(f"=== parameter_health_anomalies_and_human_signals ===\n{signals}")
     if review_digest_text.strip():
         parts.append(f"=== external_review_digest ===\n{review_digest_text.strip()[:16000]}")
     if iteration_report_text.strip():

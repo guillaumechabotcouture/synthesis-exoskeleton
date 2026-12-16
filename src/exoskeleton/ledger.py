@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import datetime as _dt
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,42 @@ VALID_TIERS = {
 
 VALID_CRITIQUE_STATUSES = {"open", "resolved", "evidence_limited", "dissent"}
 VALID_SEVERITIES = {"pivotal", "non_pivotal"}
+VALID_AUTHOR_TYPES = {"human", "ai_agent"}
+
+_AI_AUTHOR_TOKENS = (
+    "claude",
+    "codex",
+    "gpt",
+    "gemini",
+    "openai",
+    "anthropic",
+    "deepseek",
+    "llama",
+    "sonnet",
+    "opus",
+    "haiku",
+    "audit",
+    "specialist",
+    "critic",
+    "hybrid",
+    "exoskeleton",
+    "agent",
+    "llm",
+    "bot",
+    "model",
+    "pipeline",
+    "scout",
+    "skeptic",
+    "contrarian",
+    "investigator",
+    "gatekeeper",
+    "triage",
+    "patcher",
+    "planner",
+    "automated",
+)
+_SHORT_AI_TOKEN_RE = re.compile(r"(?<![a-z0-9])(?:o1|o3|o4)(?![a-z0-9])")
+_HUMAN_MARKER_RE = re.compile(r"(?<!non[-_ ])(?<![a-z0-9])human(?![a-z0-9])")
 
 _FILES = {
     "facts": ("facts.yaml", "id"),
@@ -51,6 +88,47 @@ def _normalize_severity(raw: Any) -> str | None:
     if s in VALID_SEVERITIES:
         return s
     return None
+
+
+def _normalize_author_type(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip().lower().replace("-", "_").replace(" ", "_")
+    if not s:
+        return None
+    if s in VALID_AUTHOR_TYPES:
+        return s
+    return None
+
+
+def classify_author_type(entry: dict[str, Any] | None) -> str:
+    """Classify a critique or note entry as `'human'` or `'ai_agent'`.
+
+    Explicit `author_type` wins when valid. When omitted, defaults conservatively to
+    `'ai_agent'` unless unmistakably marked human, so AI-generated reviews are never
+    mislabeled as human expert sign-off.
+    """
+    if not isinstance(entry, dict):
+        return "ai_agent"
+
+    explicit = _normalize_author_type(entry.get("author_type"))
+    if explicit is not None:
+        return explicit
+
+    if entry.get("provider") or entry.get("model"):
+        return "ai_agent"
+
+    author = str(entry.get("author") or "").strip().lower()
+    if not author:
+        return "ai_agent"
+
+    if any(tok in author for tok in _AI_AUTHOR_TOKENS) or _SHORT_AI_TOKEN_RE.search(author):
+        return "ai_agent"
+
+    if _HUMAN_MARKER_RE.search(author):
+        return "human"
+
+    return "ai_agent"
 
 
 def _normalize_json_scalars(obj: Any) -> Any:
@@ -179,6 +257,13 @@ def validate_ledger(ledger: dict[str, dict[str, dict[str, Any]]]) -> list[str]:
         if sev is None:
             errors.append(f"Critique {crid}: invalid severity '{raw_sev}' (use 'pivotal' or 'non_pivotal')")
 
+        raw_at = cr.get("author_type")
+        if raw_at is not None and str(raw_at).strip() != "":
+            if _normalize_author_type(raw_at) is None:
+                errors.append(
+                    f"Critique {crid}: invalid author_type '{raw_at}' (use 'human' or 'ai_agent')"
+                )
+
         targets = _as_str_list(cr.get("targets"))
         if sev == "pivotal" and not targets:
             errors.append(f"Critique {crid}: pivotal critique must specify at least one target")
@@ -214,8 +299,14 @@ def validate_ledger(ledger: dict[str, dict[str, dict[str, Any]]]) -> list[str]:
                     f"with active pivotal critique(s): {cr_list}"
                 )
 
-    # 4. Notes reference checks
+    # 4. Notes reference & author_type checks
     for nid, n in sorted(notes.items()):
+        raw_at = n.get("author_type")
+        if raw_at is not None and str(raw_at).strip() != "":
+            if _normalize_author_type(raw_at) is None:
+                errors.append(
+                    f"Note {nid}: invalid author_type '{raw_at}' (use 'human' or 'ai_agent')"
+                )
         for tid in _as_str_list(n.get("targets")):
             if tid != "general" and tid not in claims and tid not in studies and tid not in facts:
                 errors.append(f"Note {nid}: unknown target '{tid}'")

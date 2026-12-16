@@ -11,15 +11,26 @@ from pathlib import Path
 import pytest
 import yaml
 
-from exoskeleton.audit import audit_scenarios_csv, audit_studies_registry, audit_study_dir
+from exoskeleton.audit import (
+    audit_quarantine_compliance,
+    audit_scenarios_csv,
+    audit_studies_registry,
+    audit_study,
+    audit_study_dir,
+    check_markdown_quarantine_leaks,
+)
+from exoskeleton.bundle import audit_bundle_hygiene, build_inspectable_bundle
 from exoskeleton.cli import _parse_critic_specs, main as cli_main
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
-from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
+from exoskeleton.ledger import classify_author_type, export_snapshot, load_ledger, validate_ledger
+from exoskeleton.plan import _assemble_planning_context
 from exoskeleton.publish import publish_release
 from exoskeleton.rag import HybridRAG, normalize_ligatures
 from exoskeleton.review import (
+    PRIMED_REVIEW_LENSES,
     CriticSpec,
     _build_cli_command,
+    build_primed_review_prompt,
     extract_findings,
     format_review_digest,
     merge_critiques_yaml,
@@ -801,5 +812,577 @@ def test_docx_breaks_table_header_keep_and_list_restart(tmp_path: Path) -> None:
     assert "<w:keepNext/>" in xml
     assert "<w:hyperlink" in xml and "https://doi.org/10.1000/example" in rels
     assert "ListNumber" not in xml and "Restarted first item" in xml
+
+
+def test_honest_ai_vs_human_labeling_separation_and_validation(tmp_path: Path) -> None:
+    """AI-only reviews never emit 'Human Reviewer' headings; mixed Human + AI separate cleanly."""
+    # Safe inference checks
+    assert classify_author_type({"author": "claude-opus"}) == "ai_agent"
+    assert classify_author_type({"author": "codex-logic_auditor-1"}) == "ai_agent"
+    assert classify_author_type({"author": "gpt-5-specialist"}) == "ai_agent"
+    assert classify_author_type({"author": "gemini-critic"}) == "ai_agent"
+    assert classify_author_type({"author": "exoskeleton-iterate"}) == "ai_agent"
+    assert classify_author_type({"author": "hybrid-pipeline"}) == "ai_agent"
+    assert classify_author_type({"author": "reviewer-a"}) == "ai_agent"  # ambiguous never claims human
+    assert classify_author_type({"author": "non-human-bot"}) == "ai_agent"
+    assert classify_author_type({"author": "Dr. A. Smith", "author_type": "human"}) == "human"
+    assert classify_author_type({"author": "Dr. B. Lee (human)"}) == "human"
+    assert classify_author_type({"author": "human-expert"}) == "human"
+
+    # Part A: AI-only ledger
+    ai_ledger = tmp_path / "ai_only"
+    ai_ledger.mkdir()
+    _write_synthetic_ledger(ai_ledger)
+    # Add invalid author_type check first
+    bad = load_ledger(ai_ledger)
+    bad["critiques"]["CR1"]["author_type"] = "oracle"
+    bad["notes"]["N1"]["author_type"] = "cyborg"
+    errs = validate_ledger(bad)
+    assert any("CR1" in e and "author_type" in e for e in errs)
+    assert any("N1" in e and "author_type" in e for e in errs)
+
+    # Publish AI-only ledger
+    ai_out = tmp_path / "ai_out"
+    ai_summary = publish_release(ai_ledger, ai_out)
+    assert ai_summary["review_provenance"] == {
+        "human_critiques": 0,
+        "ai_critiques": 1,
+        "human_notes": 0,
+        "ai_notes": 1,
+    }
+    pkt_ai = (ai_out / "evidence_packets" / "C1.md").read_text(encoding="utf-8")
+    assert "## Human Reviewer Notes" not in pkt_ai
+    assert "## Multi-Model & Human Critique Trail" not in pkt_ai
+    assert "## Human Expert Review" not in pkt_ai
+    assert "## Automated & Multi-Model Critique Trail" in pkt_ai
+    assert "## Open Questions & Follow-Up Notes" in pkt_ai
+    assert "[AI Agent]" in pkt_ai
+    assert "[Human]" not in pkt_ai
+
+    brief_ai = Path(ai_summary["brief_md"]).read_text(encoding="utf-8")
+    assert "Human-Reader Edition" not in brief_ai
+    assert "## Human Reviewer" not in brief_ai
+
+    # Part B: Mixed Human + AI critiques & notes
+    mix_ledger = tmp_path / "mixed"
+    mix_ledger.mkdir()
+    _write_synthetic_ledger(mix_ledger)
+    crits = yaml.safe_load((mix_ledger / "critiques.yaml").read_text(encoding="utf-8"))
+    crits["critiques"].append(
+        {
+            "critique_id": "CR-HUM",
+            "author": "Dr. Jane Expert",
+            "author_type": "human",
+            "severity": "non_pivotal",
+            "status": "open",
+            "targets": ["C1"],
+            "summary": "Check rural transport cost assumptions in Phase 2.",
+        }
+    )
+    (mix_ledger / "critiques.yaml").write_text(yaml.safe_dump(crits), encoding="utf-8")
+
+    notes = yaml.safe_load((mix_ledger / "notes.yaml").read_text(encoding="utf-8"))
+    notes["notes"][0]["author"] = "codex-scout"
+    notes["notes"][0]["author_type"] = "ai_agent"
+    notes["notes"][0]["kind"] = "data_need"
+    notes["notes"].append(
+        {
+            "note_id": "N-HUM",
+            "author": "Dr. Jane Expert",
+            "author_type": "human",
+            "kind": "question",
+            "targets": ["C1"],
+            "text": "Verify clinic cold-chain capacity before rollout.",
+        }
+    )
+    (mix_ledger / "notes.yaml").write_text(yaml.safe_dump(notes), encoding="utf-8")
+
+    mix_out = tmp_path / "mix_out"
+    mix_summary = publish_release(mix_ledger, mix_out)
+    assert mix_summary["review_provenance"] == {
+        "human_critiques": 1,
+        "ai_critiques": 1,
+        "human_notes": 1,
+        "ai_notes": 1,
+    }
+    pkt_mix = (mix_out / "evidence_packets" / "C1.md").read_text(encoding="utf-8")
+    assert "## Human Expert Review" in pkt_mix
+    assert "## Automated & Multi-Model Critique Trail" in pkt_mix
+    assert "## Open Questions & Follow-Up Notes" in pkt_mix
+    assert "## Human Reviewer Notes & Follow-Up Questions" not in pkt_mix
+
+    # Human critique lives ONLY in Human Expert Review; AI critique lives ONLY in Automated trail
+    h_idx = pkt_mix.index("## Human Expert Review")
+    a_idx = pkt_mix.index("## Automated & Multi-Model Critique Trail")
+    n_idx = pkt_mix.index("## Open Questions & Follow-Up Notes")
+    human_sec = pkt_mix[h_idx:a_idx]
+    ai_sec = pkt_mix[a_idx:n_idx]
+    notes_sec = pkt_mix[n_idx:]
+
+    assert "[Human]" in human_sec and "CR-HUM" in human_sec and "CR1" not in human_sec
+    assert "[AI Agent]" in ai_sec and "CR1" in ai_sec and "CR-HUM" not in ai_sec
+    assert "[Human]" in notes_sec and "N-HUM" in notes_sec
+    assert "[AI Agent]" in notes_sec and "N1" in notes_sec
+
+    brief_mix = Path(mix_summary["brief_md"]).read_text(encoding="utf-8")
+    assert "1 human critique, 1 AI-agent critique; 1 human note, 1 AI-agent note" in brief_mix
+    assert "[Human] CR-HUM" in brief_mix
+    assert "[Human] Question" in brief_mix
+    assert "[AI Agent] Data Need" in brief_mix
+
+
+def test_parameter_health_rich_minimal_missing_and_rendered_tables(tmp_path: Path) -> None:
+    """audit_study extracts parameter_health cleanly across rich, minimal, and missing calibration.json."""
+    # 1. Rich study with calibration.json + model/engine.py
+    rich = tmp_path / "sim-rich"
+    (rich / "output").mkdir(parents=True)
+    (rich / "model").mkdir(parents=True)
+    (rich / "model" / "engine.py").write_text(
+        "def run_sim():\n    # 50-year burn-in to equilibrium before intervention\n    return 1.0\n",
+        encoding="utf-8",
+    )
+    (rich / "output" / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\narm_a,cost,100,80,120\n",
+        encoding="utf-8",
+    )
+    (rich / "output" / "governance_appendix.md").write_text(
+        "| `study_admission` | admit_scoped |\n| `open_pivotal_fixable` | [] |\n",
+        encoding="utf-8",
+    )
+    (rich / "output" / "calibration.json").write_text(
+        json.dumps(
+            {
+                "burnin_check": {"passed": True, "max_rel_drift": 1e-4},
+                "stage1_micro": {
+                    "summary": {"p_micro_1": {"mean": 0.4, "sd": 0.05}},
+                },
+                "fixed_parameters": {"k_fixed_1": 1.2, "k_fixed_2": 0.8},
+                "sampler": {
+                    "rhat_max": 1.008,
+                    "ess_min": 920.5,
+                    "deep_mode_ess_target": 100.0,  # must NOT overwrite ess_min
+                    "retry_disclosure": {"first_attempt": {"rhat_max": 1.45, "ess": 25.0}},  # must NOT pollute
+                },
+                "rolling_origin": {"ro1": {"rhat_max": 1.12, "ess": 120.0}},  # must NOT pollute full posterior
+                "sampler_history": {"ess_history": [12.0, 40.0]},  # must NOT overwrite ess_min
+                "pre_calibration": {
+                    "synthetic_recovery": {
+                        "parameters": {"fake_rec": {"z_shift": 9.9}},  # must NOT flag real tension
+                    }
+                },
+                "posterior_summary": {
+                    "alpha": {"z_shift": 3.1, "prior_95ci": [0.1, 0.5], "post_median": 0.3},
+                    "beta": {"z_shift": 0.8, "prior_95ci": [1.0, 2.0], "post_median": 2.4},
+                    "gamma": {"z_shift": 0.5, "prior_95ci": [0.0, 1.0], "post_median": 0.4},
+                    "delta": {"prior_mean": 0.0, "prior_sd": 1.0, "post_median": -2.9},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_rich = audit_study(rich, study_id="sim-rich")
+    ph_rich = res_rich["parameter_health"]
+    assert ph_rich["calibration_exists"] is True
+    assert ph_rich["engine_exists"] is True
+    assert ph_rich["has_burnin_check"] is True
+    assert ph_rich["engine_has_burnin_or_equilibrium"] is True
+    assert ph_rich["prior_posterior_tension_flags"] == ["alpha", "beta", "delta"]
+    assert ph_rich["fixed_params_declared"] == 3
+    assert ph_rich["stage1_micro_declared"] is True
+    assert ph_rich["rhat_max"] == pytest.approx(1.008)
+    assert ph_rich["ess_min"] == pytest.approx(920.5)
+
+    # 2. Minimal empty calibration.json (plus unrelated stationary rolling folds must NOT falsely trigger burn-in)
+    minimal = tmp_path / "sim-min"
+    (minimal / "output").mkdir(parents=True)
+    (minimal / "output" / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\narm_a,cost,10,8,12\n",
+        encoding="utf-8",
+    )
+    (minimal / "output" / "calibration.json").write_text(
+        json.dumps({"rolling_origin": {"pooled_stationary_folds_1_2": {"wape": 0.07}}}),
+        encoding="utf-8",
+    )
+    res_min = audit_study_dir(minimal, study_id="sim-min")
+    ph_min = res_min["parameter_health"]
+    assert ph_min["calibration_exists"] is True
+    assert ph_min["has_burnin_check"] is False
+    assert ph_min["prior_posterior_tension_flags"] == []
+    assert ph_min["fixed_params_declared"] == 0
+    assert ph_min["rhat_max"] is None
+    assert ph_min["ess_min"] is None
+
+    # 3. Missing calibration.json
+    missing = tmp_path / "sim-missing"
+    (missing / "output").mkdir(parents=True)
+    (missing / "output" / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\narm_a,cost,10,8,12\n",
+        encoding="utf-8",
+    )
+    ph_miss = audit_study_dir(missing, study_id="sim-missing")["parameter_health"]
+    assert ph_miss["calibration_exists"] is False
+    assert ph_miss["has_burnin_check"] is False
+    assert ph_miss["rhat_max"] is None and ph_miss["ess_min"] is None
+
+    # 4. Verify Parameter & Physics Health renders in Evidence Packet & Appendix C
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+    aud_path = tmp_path / "studies_audit.json"
+    aud_path.write_text(json.dumps({"sim-01": res_rich}), encoding="utf-8")
+    rel_out = tmp_path / "rel_ph"
+    summary = publish_release(ledger_dir, rel_out, studies_audit_path=aud_path)
+    pkt = (rel_out / "evidence_packets" / "C1.md").read_text(encoding="utf-8")
+    brief = Path(summary["brief_md"]).read_text(encoding="utf-8")
+    assert "Parameter & Physics Health" in pkt
+    assert "Burn-in: ok" in pkt and "Tension: 3 (alpha, beta, delta)" in pkt and "Fixed: 3" in pkt
+    assert "Parameter & Physics Health" in brief
+    assert "920 / 1.008" in brief
+
+
+def test_quarantine_flagging_and_separation_in_packets_and_briefs(tmp_path: Path) -> None:
+    """Quarantined studies/claims are flagged on leaks and separated under explicit policy-quarantine headings."""
+    ledger_dir = tmp_path / "q_ledger"
+    ledger_dir.mkdir()
+    (ledger_dir / "facts.yaml").write_text(
+        yaml.safe_dump({"facts": [{"id": "F1", "statement": "Primary baseline rate = 12%."}]}),
+        encoding="utf-8",
+    )
+    (ledger_dir / "studies.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "studies": [
+                    {"study_id": "sim-admit", "wave": "w1", "path": "sim-admit"},
+                    {"study_id": "sim-blocked", "wave": "w1", "path": "sim-blocked"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ledger_dir / "claims.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "claims": [
+                    {
+                        "claim_id": "C-SETTLED",
+                        "theme": "Core Portfolio",
+                        "tier": "high_confidence",
+                        "claim": "Verified primary intervention costs $120/unit.",
+                        "supported_by_facts": ["F1"],
+                        "supported_by_studies": ["sim-admit"],
+                    },
+                    {
+                        "claim_id": "C-LEAK",
+                        "theme": "Core Portfolio",
+                        "tier": "directional_conditional",
+                        "headline": "Modeled ICER is $410/DALY across regions.",
+                        "claim": "Program B achieves an ICER of $410/DALY with 18% reduction.",
+                        "supported_by_studies": ["sim-blocked"],
+                        "evidence_table": [
+                            {"Study": "sim-blocked", "ICER": "$410/DALY"},
+                        ],
+                    },
+                    {
+                        "claim_id": "C-WITHHELD",
+                        "theme": "Core Portfolio",
+                        "tier": "exploratory_withheld",
+                        "headline": "Exploratory diagnostic ICER $890/DALY.",
+                        "claim": "Exploratory diagnostic suggests $890/DALY under uncalibrated priors.",
+                        "supported_by_studies": ["sim-blocked"],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ledger_dir / "critiques.yaml").write_text(yaml.safe_dump({"critiques": []}), encoding="utf-8")
+    (ledger_dir / "notes.yaml").write_text(yaml.safe_dump({"notes": []}), encoding="utf-8")
+
+    studies_audit = {
+        "sim-admit": {"study_admission": "admit_scoped", "quarantined": False, "holdout_wape": 0.06},
+        "sim-blocked": {"study_admission": "pivotal_blocked", "quarantined": True, "holdout_wape": 0.28},
+    }
+    aud_path = tmp_path / "audit.json"
+    aud_path.write_text(json.dumps(studies_audit), encoding="utf-8")
+
+    # 1. Compliance helper flags C-LEAK (directional_conditional citing pivotal_blocked with $410/DALY)
+    #    but does NOT flag C-WITHHELD (already exploratory_withheld) or C-SETTLED (admitted study)
+    ledger = load_ledger(ledger_dir)
+    warns = audit_quarantine_compliance(ledger, studies_audit)
+    assert len(warns) == 1
+    assert warns[0]["scope"] == "claim"
+    assert warns[0]["claim_id"] == "C-LEAK"
+    assert "sim-blocked" in warns[0]["quarantined_studies"]
+
+    # 2. Markdown leak detector catches unquarantined headline quote, ignores Quarantined Diagnostics section
+    leaky_md = (
+        "# Synthesis Brief\n\n"
+        "## Headline Policy Table\n\n"
+        "| Study | Modeled ICER |\n| --- | --- |\n"
+        "| sim-blocked | $410/DALY |\n\n"
+        "## Quarantined Diagnostics — Do Not Cite for Policy\n\n"
+        "| sim-blocked | $410/DALY |\n"
+    )
+    md_warns = check_markdown_quarantine_leaks(leaky_md, studies_audit, ledger=ledger)
+    assert len(md_warns) == 1
+    assert md_warns[0]["section"] == "Headline Policy Table"
+    assert "sim-blocked" in md_warns[0]["referenced_ids"]
+
+    # 3. strict_quarantine=True blocks publication when leaks exist
+    with pytest.raises(ValueError, match="quarantined policy magnitude leaks"):
+        publish_release(ledger_dir, tmp_path / "strict_fail", studies_audit_path=aud_path, strict_quarantine=True)
+
+    # 4. Published brief, index, and packets cleanly quarantine C-LEAK & C-WITHHELD away from settled headline tables
+    rel_out = tmp_path / "q_rel"
+    summary = publish_release(ledger_dir, rel_out, studies_audit_path=aud_path)
+    assert len(summary["quarantine_warnings"]) == 1  # claim-level warning on C-LEAK; 0 markdown leaks!
+
+    brief = Path(summary["brief_md"]).read_text(encoding="utf-8")
+    kf_idx = brief.index("## Key Findings by Decision Theme")
+    q_idx = brief.index("## Quarantined Diagnostics — Do Not Cite for Policy")
+    settled_body = brief[kf_idx:q_idx]
+    assert "C-SETTLED" in settled_body
+    assert "C-WITHHELD" not in settled_body
+    assert "C-LEAK" not in settled_body
+    assert "C-WITHHELD" in brief[q_idx:] and "C-LEAK" in brief[q_idx:]
+
+    pkt_q = (rel_out / "evidence_packets" / "C-LEAK.md").read_text(encoding="utf-8")
+    assert "Quarantined Diagnostics — Do Not Cite for Policy" in pkt_q
+    assert "[QUARANTINED]" in pkt_q
+
+    idx_md = Path(summary["index_md"]).read_text(encoding="utf-8")
+    assert "## Quarantined Diagnostics — Do Not Cite for Policy" in idx_md
+    assert idx_md.index("C-SETTLED") < idx_md.index("## Quarantined Diagnostics — Do Not Cite for Policy")
+    assert idx_md.index("## Quarantined Diagnostics — Do Not Cite for Policy") < idx_md.index("C-WITHHELD")
+
+
+def test_build_inspectable_bundle_hygiene_repro_provenance_and_cli(tmp_path: Path) -> None:
+    """build_inspectable_bundle copies safe non-sealed data + REPRODUCE.md, scrubs secrets/holdouts/caches, and reports provenance."""
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+
+    # Add one explicit human critique alongside the existing AI critique
+    crits = yaml.safe_load((ledger_dir / "critiques.yaml").read_text(encoding="utf-8"))
+    crits["critiques"].append(
+        {
+            "critique_id": "CR-H1",
+            "author": "Dr. A. Expert",
+            "author_type": "human",
+            "severity": "non_pivotal",
+            "status": "open",
+            "targets": ["C1"],
+            "summary": "Verify transport cost breakdown.",
+        }
+    )
+    (ledger_dir / "critiques.yaml").write_text(yaml.safe_dump(crits), encoding="utf-8")
+
+    # Build a synthetic study directory containing safe inputs + forbidden/secret/cache/oversized files
+    study = ledger_dir / "sim-01"
+    (study / "model" / "__pycache__").mkdir(parents=True)
+    (study / "output").mkdir(parents=True)
+    (study / "data_collected" / "local_redacted").mkdir(parents=True)
+    (study / "data_collected" / "raw_archives").mkdir(parents=True)
+    (study / "data").mkdir(parents=True)
+
+    (study / "model" / "engine.py").write_text(
+        "# Generated under /Users/alice/private_proj\n"
+        "def step(x):\n    return x * 0.9\n",
+        encoding="utf-8",
+    )
+    (study / "model" / "reproduce.py").write_text("print('ok')\n", encoding="utf-8")
+    (study / "model" / "__pycache__" / "engine.cpython-314.pyc").write_bytes(b"pyc-bytes")
+
+    (study / "output" / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\narm_a,cost,100,80,120\n",
+        encoding="utf-8",
+    )
+    (study / "output" / "calibration.json").write_text(
+        json.dumps({"burnin_check": {"passed": True}, "rhat_max": 1.004, "ess_min": 1200}),
+        encoding="utf-8",
+    )
+    (study / "output" / "report.md").write_text(
+        "Source path was /Users/alice/work/run1.\n",
+        encoding="utf-8",
+    )
+    (study / "output" / "governance_appendix.md").write_text(
+        "| `study_admission` | admit_scoped |\n| `open_pivotal_fixable` | [] |\n",
+        encoding="utf-8",
+    )
+    (study / "output" / "posterior.npz").write_bytes(b"NPZ-BINARY")
+    (study / "output" / "cache.pkl").write_bytes(b"PKL-BINARY")
+
+    # Safe non-sealed training data
+    (study / "data_collected" / "train_series.csv").write_text("year,count\n2020,100\n", encoding="utf-8")
+    (study / "data_collected" / "data_manifest.json").write_text(
+        json.dumps({"source": "/Users/alice/raw/train_series.csv"}),
+        encoding="utf-8",
+    )
+    (study / "data_collected" / "notes.md").write_text("Clean training documentation.\n", encoding="utf-8")
+    (study / "data" / "extra_clean.csv").write_text("id,val\n1,0.5\n", encoding="utf-8")
+
+    # Forbidden sealed holdouts, redacted dirs, secrets, and oversized data file (> 0.01 MB)
+    (study / "data_collected" / "holdouts.csv").write_text("year,holdout\n2024,99\n", encoding="utf-8")
+    (study / "data_collected" / "site_rct_holdout_v1.csv").write_text("arm,y\n1,0.5\n", encoding="utf-8")
+    (study / "data_collected" / "withhold_validation.csv").write_text("x,y\n1,2\n", encoding="utf-8")
+    (study / "data_collected" / "local_redacted" / "private.csv").write_text("pii,1\n", encoding="utf-8")
+    (study / "data_collected" / "raw_archives" / "dump.csv").write_text("raw,1\n", encoding="utf-8")
+    (study / "data_collected" / "leaked_secret.json").write_text(
+        json.dumps({"api_key": "sk-ant-syntheticsecret1234567890"}),
+        encoding="utf-8",
+    )
+    (study / "data" / "oversized.csv").write_text("a,b\n" + ("1,2\n" * 4000), encoding="utf-8")
+
+    # Publish a small synthesis packet first
+    packet_dir = tmp_path / "packet"
+    publish_release(ledger_dir, packet_dir, brief_stem="SYNTH_BRIEF")
+
+    bundle_dir = tmp_path / "runnable_bundle"
+    zip_out = tmp_path / "runnable_bundle.zip"
+    res = build_inspectable_bundle(
+        ledger_dir,
+        bundle_dir,
+        packet_dir=packet_dir,
+        brief_stem="SYNTH_BRIEF",
+        version_label="v1-test",
+        max_data_file_mb=0.01,
+        zip_output=True,
+        zip_path=zip_out,
+    )
+    assert res["ok"] is True
+    assert res["hygiene_ok"] is True
+    assert res["study_count"] == 1
+    assert res["data_files_copied"] == 4  # train_series.csv, data_manifest.json, notes.md, extra_clean.csv
+    assert res["excluded_count"] >= 9
+    assert res["review_provenance"] == {
+        "human_critiques": 1,
+        "ai_critiques": 1,
+        "human_notes": 0,
+        "ai_notes": 1,
+    }
+    assert audit_bundle_hygiene(bundle_dir, max_data_file_mb=0.01) == []
+
+    # Verify required top-level files & content
+    assert (bundle_dir / "MANIFEST.json").is_file()
+    ai_readme = (bundle_dir / "AI_README.md").read_text(encoding="utf-8")
+    assert "1 human critique" in ai_readme
+    assert "1 AI-agent critique" in ai_readme
+    assert "0 human notes" in ai_readme and "1 AI-agent note" in ai_readme
+    assert "Quarantined Diagnostics — Do Not Cite for Policy" in ai_readme
+
+    repro_md = (bundle_dir / "REPRODUCE.md").read_text(encoding="utf-8")
+    assert "studies/sim-01/model/reproduce.py" in repro_md
+    assert "data_collected" in repro_md and "holdouts.csv" in repro_md
+
+    # Safe data included; forbidden/secret/cache/oversized strictly absent
+    assert (bundle_dir / "studies" / "sim-01" / "data_collected" / "train_series.csv").is_file()
+    assert (bundle_dir / "studies" / "sim-01" / "data" / "extra_clean.csv").is_file()
+    assert not (bundle_dir / "studies" / "sim-01" / "data_collected" / "holdouts.csv").exists()
+    assert not (bundle_dir / "studies" / "sim-01" / "data_collected" / "site_rct_holdout_v1.csv").exists()
+    assert not (bundle_dir / "studies" / "sim-01" / "data_collected" / "withhold_validation.csv").exists()
+    assert not (bundle_dir / "studies" / "sim-01" / "data_collected" / "local_redacted").exists()
+    assert not (bundle_dir / "studies" / "sim-01" / "data_collected" / "raw_archives").exists()
+    assert not (bundle_dir / "studies" / "sim-01" / "data_collected" / "leaked_secret.json").exists()
+    assert not (bundle_dir / "studies" / "sim-01" / "data" / "oversized.csv").exists()
+    assert not (bundle_dir / "studies" / "sim-01" / "model" / "__pycache__").exists()
+    assert not (bundle_dir / "studies" / "sim-01" / "output" / "posterior.npz").exists()
+    assert not (bundle_dir / "studies" / "sim-01" / "output" / "cache.pkl").exists()
+
+    # Local /Users/ path sanitized cleanly
+    assert "/Users/" not in (bundle_dir / "studies" / "sim-01" / "output" / "report.md").read_text(encoding="utf-8")
+    assert "<user_home>" in (bundle_dir / "studies" / "sim-01" / "output" / "report.md").read_text(encoding="utf-8")
+
+    # Verified ZIP contains REPRODUCE.md & safe training CSV and excludes holdouts.csv
+    with zipfile.ZipFile(zip_out) as zf:
+        znames = set(zf.namelist())
+        assert f"{bundle_dir.name}/REPRODUCE.md" in znames
+        assert f"{bundle_dir.name}/studies/sim-01/data_collected/train_series.csv" in znames
+        assert not any("holdouts.csv" in n or "leaked_secret.json" in n for n in znames)
+
+    # CLI `exo bundle` / `exoskeleton bundle` works end-to-end (with --no-zip)
+    cli_out = tmp_path / "cli_bundle"
+    assert cli_main(["bundle", str(ledger_dir), str(cli_out), "--no-zip", "--max-data-file-mb", "0.01"]) == 0
+    assert (cli_out / "MANIFEST.json").is_file() and (cli_out / "REPRODUCE.md").is_file()
+
+
+def test_primed_review_lenses_and_plan_physics_human_signals(tmp_path: Path) -> None:
+    """All 3 non-caging primed review lenses build clean prompts and plan.py surfaces physics + human signals."""
+    expected_lenses = {"physics_say_do", "executive_quarantine", "cross_study_logic"}
+    assert set(PRIMED_REVIEW_LENSES.keys()) == expected_lenses
+
+    for lens in sorted(expected_lenses):
+        p_open = build_primed_review_prompt(
+            lens,
+            draft_text="Synthetic draft text.",
+            context_text="Synthetic context.",
+            bundle_path="/tmp/synthetic_bundle",
+        )
+        assert len(p_open) > 300
+        assert lens in p_open
+        assert "NOT a rigid checklist" in p_open
+        assert "/tmp/synthetic_bundle" in p_open
+        assert "Synthetic draft text." in p_open
+
+        p_json = build_primed_review_prompt(lens, structured_json=True)
+        assert '"findings"' in p_json and '"gaps_and_questions"' in p_json
+
+    with pytest.raises(ValueError, match="Unknown primed review lens"):
+        build_primed_review_prompt("nonexistent_lens")
+
+    # CLI `review --lens ... --prompt-out` works cleanly without invoking external LLM
+    prompt_out = tmp_path / "lens_prompt.md"
+    rc = cli_main(
+        [
+            "review",
+            "--lens",
+            "executive_quarantine",
+            "--bundle",
+            str(tmp_path / "bundle_ref"),
+            "--prompt-out",
+            str(prompt_out),
+        ]
+    )
+    assert rc == 0
+    txt = prompt_out.read_text(encoding="utf-8")
+    assert "Quarantined Diagnostics" in txt and "human" in txt.lower()
+
+    # Plan context surfaces parameter_health anomalies and human critiques
+    ledger_dir = tmp_path / "plan_ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+    crits = yaml.safe_load((ledger_dir / "critiques.yaml").read_text(encoding="utf-8"))
+    crits["critiques"].append(
+        {
+            "critique_id": "CR-HUMAN",
+            "author": "Dr. Domain Reviewer",
+            "author_type": "human",
+            "severity": "non_pivotal",
+            "status": "open",
+            "targets": ["C1"],
+            "summary": "Check clinic capacity ceiling.",
+        }
+    )
+    (ledger_dir / "critiques.yaml").write_text(yaml.safe_dump(crits), encoding="utf-8")
+    ctx = _assemble_planning_context(
+        ledger_dir,
+        studies_audit={
+            "sim-01": {
+                "study_admission": "admit_scoped",
+                "parameter_health": {
+                    "calibration_exists": True,
+                    "has_burnin_check": False,
+                    "prior_posterior_tension_flags": ["beta0"],
+                    "rhat_max": 1.09,
+                    "ess_min": 250.0,
+                },
+            }
+        },
+    )
+    assert "parameter_health_anomalies_and_human_signals" in ctx
+    assert "prior_posterior_tension=['beta0']" in ctx
+    assert "no_burnin_check_in_calibration_json" in ctx
+    assert "Human Critique `CR-HUMAN`" in ctx
+
+
 
 

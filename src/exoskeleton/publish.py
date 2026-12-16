@@ -32,7 +32,19 @@ from typing import Any, Sequence
 
 import yaml
 
-from exoskeleton.ledger import load_ledger, validate_ledger
+from exoskeleton.audit import (
+    audit_quarantine_compliance,
+    is_claim_quarantined,
+    is_study_quarantined,
+)
+from exoskeleton.ledger import classify_author_type, load_ledger, validate_ledger
+
+AUTHOR_TYPE_BADGES = {
+    "human": "[Human]",
+    "ai_agent": "[AI Agent]",
+}
+
+QUARANTINE_SECTION_TITLE = "Quarantined Diagnostics — Do Not Cite for Policy"
 
 ORIGIN_BADGES = {
     "new_primary_data": "[New Primary Data]",
@@ -153,26 +165,214 @@ def _notes_for_target(
     return sorted(out, key=lambda x: str(x.get("note_id", "")))
 
 
-def _render_evidence_table(table: Any) -> list[str]:
-    """Render an optional quantitative/summary table (list of row dicts or headers+rows)."""
+def _author_badge(entry: dict[str, Any]) -> str:
+    return AUTHOR_TYPE_BADGES.get(classify_author_type(entry), "[AI Agent]")
+
+
+def _has_parameter_health(aud: dict[str, Any] | None) -> bool:
+    if not isinstance(aud, dict):
+        return False
+    ph = aud.get("parameter_health")
+    if not isinstance(ph, dict):
+        return False
+    return bool(
+        ph.get("calibration_exists")
+        or ph.get("engine_exists")
+        or ph.get("has_burnin_check")
+        or ph.get("prior_posterior_tension_flags")
+        or ph.get("fixed_params_declared")
+        or ph.get("stage1_micro_declared")
+        or ph.get("rhat_max") is not None
+        or ph.get("ess_min") is not None
+    )
+
+
+def _format_parameter_health(
+    aud: dict[str, Any] | None,
+    *,
+    include_convergence: bool = True,
+) -> str:
+    if not _has_parameter_health(aud):
+        return "n/a"
+    ph = (aud or {}).get("parameter_health") or {}
+    parts: list[str] = []
+    if ph.get("has_burnin_check"):
+        parts.append("Burn-in: ok")
+    elif ph.get("engine_has_burnin_or_equilibrium"):
+        parts.append("Burn-in: code-only")
+    elif ph.get("calibration_exists"):
+        parts.append("Burn-in: none")
+
+    flags = ph.get("prior_posterior_tension_flags") or []
+    if flags:
+        shown = ", ".join(str(x) for x in flags[:3])
+        extra = f" +{len(flags) - 3}" if len(flags) > 3 else ""
+        parts.append(f"Tension: {len(flags)} ({shown}{extra})")
+    elif ph.get("calibration_exists"):
+        parts.append("Tension: 0")
+
+    fp = ph.get("fixed_params_declared")
+    if isinstance(fp, bool):
+        if fp:
+            parts.append("Fixed: yes")
+    elif isinstance(fp, int) and fp > 0:
+        parts.append(f"Fixed: {fp}")
+    elif ph.get("stage1_micro_declared"):
+        parts.append("Stage1: yes")
+
+    if include_convergence:
+        rhat = ph.get("rhat_max")
+        ess = ph.get("ess_min")
+        conv_bits = []
+        if rhat is not None:
+            conv_bits.append(f"R-hat {float(rhat):.3f}")
+        if ess is not None:
+            conv_bits.append(f"ESS {float(ess):.0f}")
+        if conv_bits:
+            parts.append(" / ".join(conv_bits))
+
+    return " · ".join(parts) if parts else "n/a"
+
+
+def _normalize_evidence_table(table: Any) -> tuple[list[str], list[list[Any]]]:
     if not table:
-        return []
-    headers: list[str] = []
-    rows: list[list[Any]] = []
+        return [], []
     if isinstance(table, dict) and "headers" in table and "rows" in table:
-        headers = [str(h) for h in table["headers"]]
-        rows = [list(r) for r in table["rows"]]
-    elif isinstance(table, list) and table and isinstance(table[0], dict):
+        return [str(h) for h in table["headers"]], [list(r) for r in table["rows"]]
+    if isinstance(table, list) and table and isinstance(table[0], dict):
         seen: list[str] = []
         for row in table:
             for k in row.keys():
                 ks = str(k)
                 if ks not in seen:
                     seen.append(ks)
-        headers = seen
-        rows = [[row.get(h, "") for h in headers] for row in table]
+        return seen, [[row.get(h, "") for h in seen] for row in table]
+    return [], []
+
+
+def _split_evidence_table_by_quarantine(
+    table: Any,
+    quarantined_study_ids: set[str],
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    headers, rows = _normalize_evidence_table(table)
+    if not headers or not rows:
+        return None, None
+    if not quarantined_study_ids:
+        return {"headers": headers, "rows": rows}, None
+    pats = [
+        re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(sid)}(?![A-Za-z0-9_-])")
+        for sid in sorted(quarantined_study_ids)
+    ]
+    settled: list[list[Any]] = []
+    quarantined: list[list[Any]] = []
+    for r in rows:
+        joined = " ".join(str(c) for c in r)
+        if any(p.search(joined) for p in pats):
+            quarantined.append(r)
+        else:
+            settled.append(r)
+    return (
+        {"headers": headers, "rows": settled} if settled else None,
+        {"headers": headers, "rows": quarantined} if quarantined else None,
+    )
+
+
+def _render_study_telemetry_table(
+    study_rows: list[tuple[str, str]],
+    studies_audit: dict[str, dict[str, Any]],
+    *,
+    show_param_health: bool,
+) -> list[str]:
+    if show_param_health:
+        lines = [
+            "| Study | Relation | Admission | Holdout WAPE (Looks) | Open Pivotal | CSV Clean | Parameter & Physics Health |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ]
     else:
-        return []
+        lines = [
+            "| Study | Relation | Admission | Holdout WAPE (Looks) | Open Pivotal | CSV Clean |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ]
+    for sid, rel in study_rows:
+        aud = studies_audit.get(sid, {})
+        wape = f"{aud['holdout_wape'] * 100:.1f}%" if aud.get("holdout_wape") is not None else "n/a"
+        looks = aud.get("holdout_looks", "n/a")
+        scen_ok = (aud.get("scenarios") or {}).get("clean", "n/a")
+        piv = aud.get("open_pivotal_count")
+        piv_s = "n/a" if piv is None else str(piv)
+        adm = str(aud.get("study_admission", "n/a"))
+        if is_study_quarantined(aud):
+            adm = f"{adm} [QUARANTINED]"
+        if show_param_health:
+            ph_cell = _md_cell(_format_parameter_health(aud, include_convergence=True))
+            lines.append(
+                f"| `{_md_cell(sid)}` | {rel} | {_md_cell(adm)} | "
+                f"{wape} ({looks}) | {piv_s} | {_md_cell(scen_ok)} | {ph_cell} |"
+            )
+        else:
+            lines.append(
+                f"| `{_md_cell(sid)}` | {rel} | {_md_cell(adm)} | "
+                f"{wape} ({looks}) | {piv_s} | {_md_cell(scen_ok)} |"
+            )
+    return lines
+
+
+def _render_critique_bullets(
+    critiques: list[dict[str, Any]],
+    *,
+    badge: str,
+    empty_message: str,
+    open_heading: str = "### Open / Dissenting / Evidence-Limited Critiques",
+    resolved_heading: str = "### Resolved Critiques",
+) -> list[str]:
+    open_crits = [
+        c for c in critiques if str(c.get("status", "open")).lower() in _UNRESOLVED_CRITIQUE_STATUSES
+    ]
+    resolved_crits = [c for c in critiques if str(c.get("status", "")).lower() == "resolved"]
+    lines: list[str] = []
+    if open_crits:
+        lines.append(open_heading)
+        for cr in open_crits:
+            link_tag = f" · `{cr['link_ref']}`" if cr.get("link_ref") else ""
+            lines.append(
+                f"- **{badge} [{str(cr.get('severity', '')).upper()} · {cr.get('status')}{link_tag}] `{cr['critique_id']}`** "
+                f"(*{cr.get('author', 'critic')}*): {cr.get('summary', '')}"
+            )
+            if cr.get("evidence_basis"):
+                lines.append(f"  - *Basis:* {cr['evidence_basis']}")
+        lines.append("")
+    if resolved_crits:
+        lines.append(resolved_heading)
+        for cr in resolved_crits:
+            lines.append(
+                f"- **{badge} [RESOLVED] `{cr['critique_id']}`** (*{cr.get('author', 'critic')}*): "
+                f"{cr.get('summary', '')} → *Resolution:* {cr.get('resolution', '')}"
+            )
+        lines.append("")
+    if not open_crits and not resolved_crits:
+        lines += [f"- {empty_message}", ""]
+    return lines
+
+
+def _render_note_bullets(notes_list: list[dict[str, Any]]) -> list[str]:
+    lines: list[str] = []
+    for note in notes_list:
+        badge = _author_badge(note)
+        author = note.get("author") or "unspecified"
+        when = f", {note['date']}" if note.get("date") else ""
+        kind_tag = f"[{str(note['kind']).upper()}] " if note.get("kind") else ""
+        text = note.get("text") or note.get("note") or note.get("summary") or ""
+        lines.append(f"- **{badge} {kind_tag}`{note['note_id']}`** (*{author}{when}*): {text}")
+        if note.get("why_it_matters"):
+            lines.append(f"  - *Why it matters:* {note['why_it_matters']}")
+        if note.get("suggested_action"):
+            lines.append(f"  - *Suggested action:* {note['suggested_action']}")
+    return lines
+
+
+def _render_evidence_table(table: Any) -> list[str]:
+    """Render an optional quantitative/summary table (list of row dicts or headers+rows)."""
+    headers, rows = _normalize_evidence_table(table)
     if not headers or not rows:
         return []
     lines = [
@@ -232,6 +432,10 @@ def _render_evidence_packet(
     con_facts = [facts[f] for f in claim.get("contradicted_by_facts", []) if f in facts]
     sup_studies = [s for s in claim.get("supported_by_studies", []) if s in studies]
     con_studies = [s for s in claim.get("contradicted_by_studies", []) if s in studies]
+    quarantined_sup = [s for s in sup_studies if is_study_quarantined(studies_audit.get(s))]
+    quarantined_con = [s for s in con_studies if is_study_quarantined(studies_audit.get(s))]
+    all_quarantined_studies = sorted(set(quarantined_sup + quarantined_con))
+    claim_quarantined = is_claim_quarantined(claim, studies_audit)
 
     origin = ORIGIN_BADGES.get(str(claim.get("origin_tag", "")), f"[{claim.get('origin_tag', 'Model')}]")
     tier_lbl = TIER_LABELS.get(str(claim.get("tier", "")), str(claim.get("tier", "Unspecified")))
@@ -302,6 +506,23 @@ def _render_evidence_packet(
             f"> **[REGRESSION GUARD — RETAINED FOR AUDIT]{sup_by}:** {reason}",
             "",
         ]
+    elif claim_quarantined:
+        q_list = ", ".join(f"`{s}`" for s in all_quarantined_studies)
+        q_suffix = f" ({q_list})" if q_list else ""
+        lines += [
+            f"> **[{QUARANTINE_SECTION_TITLE}]:** This claim is held at `exploratory_withheld` "
+            f"or rests solely on withheld/blocked modeling studies{q_suffix}. All numeric diagnostics "
+            f"below are retained strictly for methodological diagnosis and must NOT be cited as settled policy estimates.",
+            "",
+        ]
+    elif quarantined_sup:
+        q_list = ", ".join(f"`{s}`" for s in quarantined_sup)
+        lines += [
+            f"> **[{QUARANTINE_SECTION_TITLE}]:** Linked modeling study(ies) {q_list} have "
+            f"withheld/blocked admission status. Their modeled numeric diagnostics are quarantined "
+            f"separately below and must NOT be mixed into settled policy estimates.",
+            "",
+        ]
 
     if claim.get("update_log"):
         lines += _render_update_log(claim["update_log"])
@@ -313,9 +534,36 @@ def _render_evidence_packet(
             lines.append(f"{i}. {step}")
         lines.append("")
 
-    ev_tbl_lines = _render_evidence_table(claim.get("evidence_table"))
-    if ev_tbl_lines:
-        lines += ["## Key Quantitative Evidence Table", ""] + ev_tbl_lines + [""]
+    if claim_quarantined:
+        ev_tbl_lines = _render_evidence_table(claim.get("evidence_table"))
+        if ev_tbl_lines:
+            lines += [
+                f"## {QUARANTINE_SECTION_TITLE} (Quantitative Table)",
+                "",
+                "*Diagnostic numbers below come from withheld/blocked validation and must NOT be cited for policy.*",
+                "",
+            ] + ev_tbl_lines + [""]
+    else:
+        settled_tbl, q_tbl = _split_evidence_table_by_quarantine(
+            claim.get("evidence_table"),
+            set(all_quarantined_studies),
+        )
+        ev_tbl_lines = _render_evidence_table(settled_tbl)
+        if ev_tbl_lines:
+            lines += ["## Key Quantitative Evidence Table", ""] + ev_tbl_lines + [""]
+        q_tbl_lines = _render_evidence_table(q_tbl)
+        explicit_q_tbl_lines = _render_evidence_table(claim.get("quarantined_evidence_table"))
+        if q_tbl_lines or explicit_q_tbl_lines:
+            lines += [
+                f"### {QUARANTINE_SECTION_TITLE}",
+                "",
+                "*Modeled diagnostics from withheld/blocked studies are separated here and must NOT be cited for policy.*",
+                "",
+            ]
+            if q_tbl_lines:
+                lines += q_tbl_lines + [""]
+            if explicit_q_tbl_lines:
+                lines += explicit_q_tbl_lines + [""]
 
     lines += ["## Supporting Facts & Primary Anchors", ""]
     if sup_facts:
@@ -334,47 +582,57 @@ def _render_evidence_packet(
         lines.append("")
 
     if sup_studies or con_studies:
-        lines += [
-            "## Linked Modeling Studies (Deterministic Audit Telemetry)",
-            "",
-            "| Study | Relation | Admission | Holdout WAPE (Looks) | Open Pivotal | CSV Clean |",
-            "| --- | --- | --- | --- | --- | --- |",
-        ]
-        for sid, rel in [(s, "Supports") for s in sup_studies] + [(s, "Contradicts") for s in con_studies]:
-            aud = studies_audit.get(sid, {})
-            wape = f"{aud['holdout_wape'] * 100:.1f}%" if aud.get("holdout_wape") is not None else "n/a"
-            looks = aud.get("holdout_looks", "n/a")
-            scen_ok = (aud.get("scenarios") or {}).get("clean", "n/a")
-            piv = aud.get("open_pivotal_count")
-            piv_s = "n/a" if piv is None else str(piv)
-            lines.append(
-                f"| `{_md_cell(sid)}` | {rel} | {_md_cell(aud.get('study_admission', 'n/a'))} | "
-                f"{wape} ({looks}) | {piv_s} | {_md_cell(scen_ok)} |"
-            )
-        lines.append("")
+        all_study_rows = [(s, "Supports") for s in sup_studies] + [(s, "Contradicts") for s in con_studies]
+        admitted_rows = [(s, rel) for s, rel in all_study_rows if not is_study_quarantined(studies_audit.get(s))]
+        quarantined_rows = [(s, rel) for s, rel in all_study_rows if is_study_quarantined(studies_audit.get(s))]
+        show_ph = any(_has_parameter_health(studies_audit.get(s)) for s, _ in all_study_rows)
 
-    lines += ["## Multi-Model & Human Critique Trail", ""]
-    if open_crits:
-        lines.append("### Open / Dissenting / Evidence-Limited Critiques")
-        for cr in open_crits:
-            link_tag = f" · `{cr['link_ref']}`" if cr.get("link_ref") else ""
-            lines.append(
-                f"- **[{str(cr.get('severity', '')).upper()} · {cr.get('status')}{link_tag}] `{cr['critique_id']}`** "
-                f"(*{cr.get('author', 'critic')}*): {cr.get('summary', '')}"
+        if admitted_rows:
+            lines += ["## Linked Modeling Studies (Deterministic Audit Telemetry)", ""]
+            lines += _render_study_telemetry_table(admitted_rows, studies_audit, show_param_health=show_ph)
+            lines.append("")
+
+        if quarantined_rows:
+            q_hdr = (
+                f"### {QUARANTINE_SECTION_TITLE} (Withheld / Blocked Studies)"
+                if admitted_rows
+                else f"## {QUARANTINE_SECTION_TITLE} (Withheld / Blocked Studies)"
             )
-            if cr.get("evidence_basis"):
-                lines.append(f"  - *Basis:* {cr['evidence_basis']}")
-        lines.append("")
-    if resolved_crits:
-        lines.append("### Resolved Critiques")
-        for cr in resolved_crits:
-            lines.append(
-                f"- **[RESOLVED] `{cr['critique_id']}`** (*{cr.get('author', 'critic')}*): "
-                f"{cr.get('summary', '')} → *Resolution:* {cr.get('resolution', '')}"
+            lines += [
+                q_hdr,
+                "",
+                "*Studies below have `exploratory_withheld` / `pivotal_blocked` admission status; their numeric outputs are quarantined for diagnostics only.*",
+                "",
+            ]
+            lines += _render_study_telemetry_table(quarantined_rows, studies_audit, show_param_health=show_ph)
+            lines.append("")
+
+    human_crits = [c for c in critiques if classify_author_type(c) == "human"]
+    ai_crits = [c for c in critiques if classify_author_type(c) != "human"]
+    human_notes = [n for n in linked_notes if classify_author_type(n) == "human"]
+
+    if human_crits or human_notes:
+        lines += ["## Human Expert Review", ""]
+        if human_crits:
+            lines += _render_critique_bullets(
+                human_crits,
+                badge=AUTHOR_TYPE_BADGES["human"],
+                empty_message="No human critiques logged for this claim.",
+                open_heading="### Open / Dissenting / Evidence-Limited Human Critiques",
+                resolved_heading="### Resolved Human Critiques",
             )
-        lines.append("")
-    if not open_crits and not resolved_crits:
-        lines += ["- No critiques logged yet for this claim.", ""]
+        if human_notes:
+            if human_crits:
+                lines += ["### Human Review Notes", ""]
+            lines += _render_note_bullets(human_notes)
+            lines.append("")
+
+    lines += ["## Automated & Multi-Model Critique Trail", ""]
+    lines += _render_critique_bullets(
+        ai_crits,
+        badge=AUTHOR_TYPE_BADGES["ai_agent"],
+        empty_message="No automated critiques logged yet for this claim.",
+    )
 
     if rag_hits:
         lines += ["## Local Corpus Literature Hits (Hybrid RAG)", ""]
@@ -389,18 +647,9 @@ def _render_evidence_packet(
             lines.append(f'- **`{hit.get("doc_id")}`**{score_txt}: "{snippet}..."')
         lines.append("")
 
-    lines += ["## Human Reviewer Notes & Follow-Up Questions", ""]
+    lines += ["## Open Questions & Follow-Up Notes", ""]
     if linked_notes:
-        for note in linked_notes:
-            author = note.get("author") or "reviewer"
-            when = f", {note['date']}" if note.get("date") else ""
-            kind_tag = f"[{str(note['kind']).upper()}] " if note.get("kind") else ""
-            text = note.get("text") or note.get("note") or note.get("summary") or ""
-            lines.append(f"- **{kind_tag}`{note['note_id']}`** (*{author}{when}*): {text}")
-            if note.get("why_it_matters"):
-                lines.append(f"  - *Why it matters:* {note['why_it_matters']}")
-            if note.get("suggested_action"):
-                lines.append(f"  - *Suggested action:* {note['suggested_action']}")
+        lines += _render_note_bullets(linked_notes)
     else:
         lines.append("- *(Add working-group questions, new field data, or rerun requests in `notes.yaml`.)*")
     lines.append("")
@@ -446,7 +695,7 @@ def _render_master_brief(
     title = narrative.get("title", "Working Group Synthesis Readout")
     subtitle = narrative.get(
         "subtitle",
-        "Human-Reader Edition — Generated Reproducibly via Synthesis Exoskeleton",
+        "Synthesis Readout — Generated Reproducibly via Synthesis Exoskeleton",
     )
 
     lines = [f"# {title}", "", f"*{subtitle}*", ""]
@@ -577,6 +826,8 @@ def _render_master_brief(
         for cid, c in claims.items()
         if c.get("tier") != "retracted" and not c.get("superseded_by")
     )
+    settled_ids = [cid for cid in active_ids if not is_claim_quarantined(claims[cid], studies_audit)]
+    quarantined_ids = [cid for cid in active_ids if is_claim_quarantined(claims[cid], studies_audit)]
     retired_ids = sorted(
         cid
         for cid, c in claims.items()
@@ -596,7 +847,7 @@ def _render_master_brief(
         "",
     ]
     by_theme: dict[str, list[tuple[str, dict[str, Any]]]] = defaultdict(list)
-    for cid in active_ids:
+    for cid in settled_ids:
         by_theme[str(claims[cid].get("theme", "General"))].append((cid, claims[cid]))
 
     for theme, group in by_theme.items():
@@ -610,6 +861,11 @@ def _render_master_brief(
                 cr
                 for cr in _critiques_for_target(ledger, cid)
                 if str(cr.get("status", "open")).lower() in _UNRESOLVED_CRITIQUE_STATUSES
+            ]
+            q_linked = [
+                s
+                for s in (c.get("supported_by_studies") or [])
+                if is_study_quarantined(studies_audit.get(s))
             ]
             lines.append(f"#### {cid} {badge} — {tier}{cred_suffix}")
             lines.append("")
@@ -641,6 +897,13 @@ def _render_master_brief(
             if limit_parts:
                 lines.append(f"- **Caveats & Flip Trigger:** {' '.join(limit_parts)}")
 
+            if q_linked:
+                q_sids = ", ".join(f"`{s}`" for s in q_linked)
+                lines.append(
+                    f"- **{QUARANTINE_SECTION_TITLE}:** Linked withheld/blocked study(ies) {q_sids} "
+                    f"are excluded from headline policy magnitudes (see Evidence Packet)."
+                )
+
             impact_txt = str(c.get("why_it_matters") or "See Evidence Packet.")
             lines.append(
                 f"- **Why It Matters:** {impact_txt} "
@@ -651,6 +914,34 @@ def _render_master_brief(
         _emit_anchor(f"after_theme:{theme}")
 
     _emit_anchor("after_claims")
+
+    # 4b. Quarantined Diagnostics — Strictly separated from settled headline policy findings
+    if quarantined_ids:
+        lines += [
+            f"## {QUARANTINE_SECTION_TITLE}",
+            "",
+            "> **Policy Quarantine Notice:** The claims and modeled diagnostics below are held at "
+            "`exploratory_withheld` or rely solely on studies with withheld/blocked admission "
+            "(`exploratory_withheld` / `pivotal_blocked`). They are retained strictly for technical "
+            "diagnosis and must NOT be cited as settled policy estimates.",
+            "",
+            "| ID | Tier | Linked Withheld / Blocked Studies | Quarantined Diagnostic Summary |",
+            "| --- | --- | --- | --- |",
+        ]
+        for cid in quarantined_ids:
+            c = claims[cid]
+            tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
+            q_sids = [
+                f"`{s}` ({studies_audit[s].get('study_admission', 'withheld')})"
+                for s in (c.get("supported_by_studies") or [])
+                if is_study_quarantined(studies_audit.get(s))
+            ]
+            q_str = ", ".join(q_sids) if q_sids else "Tier withheld"
+            summary_txt = _md_cell(c.get("headline") or _brief_sentence(c["claim"], 150))
+            lines.append(
+                f"| [{cid}](evidence_packets/{cid}.md) | **{tier}** | {_md_cell(q_str)} | {summary_txt} |"
+            )
+        lines.append("")
 
     # 5. Do-Not-Regress Log (Important negative guardrails stay in main body!)
     if retired_ids:
@@ -698,7 +989,7 @@ def _render_master_brief(
         "| ID | Origin & Confidence | Headline Finding | Why It Matters |",
         "| --- | --- | --- | --- |",
     ]
-    for cid in active_ids:
+    for cid in settled_ids:
         c = claims[cid]
         badge = ORIGIN_BADGES.get(str(c.get("origin_tag", "")), str(c.get("origin_tag", "")))
         tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
@@ -709,6 +1000,25 @@ def _render_master_brief(
             f"| [{cid}](evidence_packets/{cid}.md) | {origin_tier} | {headline} | {why} |"
         )
     lines.append("")
+
+    if quarantined_ids:
+        lines += [
+            f"### {QUARANTINE_SECTION_TITLE} (Withheld Claims)",
+            "",
+            "| ID | Origin & Status | Diagnostic Summary (Do Not Cite for Policy) | Why Quarantined |",
+            "| --- | --- | --- | --- |",
+        ]
+        for cid in quarantined_ids:
+            c = claims[cid]
+            badge = ORIGIN_BADGES.get(str(c.get("origin_tag", "")), str(c.get("origin_tag", "")))
+            tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
+            origin_tier = f"{_md_cell(badge)} **{tier}** [QUARANTINED]"
+            headline = _md_cell(c.get("headline") or _brief_sentence(c["claim"], 150))
+            why = _md_cell(c.get("key_caveat") or "Withheld / blocked validation — diagnostic only.")
+            lines.append(
+                f"| [{cid}](evidence_packets/{cid}.md) | {origin_tier} | {headline} | {why} |"
+            )
+        lines.append("")
 
     pre_existing = narrative.get("pre_existing_confirmed")
     if pre_existing and not narrative.get("new_discoveries_created"):
@@ -721,7 +1031,7 @@ def _render_master_brief(
             lines.append("")
     _emit_anchor("appendix_a")
 
-    # Appendix B: Open Multi-Model Critiques, Logical-Link Findings & Priority Research Gaps
+    # Appendix B: Open Critiques, Logical-Link Findings & Priority Research Gaps
     open_all = [
         cr
         for cr in critiques.values()
@@ -733,19 +1043,29 @@ def _render_master_brief(
         if str(n.get("kind", "")).lower() in ("gap", "question", "untested_mechanism", "data_need")
     ]
     if open_all or gap_notes:
-        lines += ["## Appendix B. Open Critiques, Logical-Link Audits & Research Gaps", ""]
+        n_h_cr = sum(1 for c in critiques.values() if classify_author_type(c) == "human")
+        n_ai_cr = len(critiques) - n_h_cr
+        n_h_n = sum(1 for n in notes.values() if classify_author_type(n) == "human")
+        n_ai_n = len(notes) - n_h_n
+        lines += [
+            "## Appendix B. Open Critiques, Logical-Link Audits & Research Gaps",
+            "",
+            f"*Review provenance: {_plural(n_h_cr, 'human critique')}, {_plural(n_ai_cr, 'AI-agent critique')}; "
+            f"{_plural(n_h_n, 'human note')}, {_plural(n_ai_n, 'AI-agent note')}.*",
+            "",
+        ]
         if open_all:
             lines += [
                 "### Open Critiques & Unresolved Dissents",
                 "",
-                "| ID & Status | Targets | Severity | Finding |",
+                "| ID, Source & Status | Targets | Severity | Finding |",
                 "| --- | --- | --- | --- |",
             ]
             for cr in sorted(open_all, key=lambda x: str(x.get("critique_id", ""))):
                 tgs = ", ".join(cr.get("targets", [])) or "general"
                 if cr.get("link_ref"):
                     tgs += f" ({cr['link_ref']})"
-                id_st = f"{cr['critique_id']} ({cr.get('status', 'open')})"
+                id_st = f"{_author_badge(cr)} {cr['critique_id']} ({cr.get('status', 'open')})"
                 lines.append(
                     f"| {_md_cell(id_st)} | {_md_cell(tgs)} | "
                     f"{_md_cell(cr.get('severity', ''))} | {_md_cell(cr.get('summary', ''))} |"
@@ -753,9 +1073,9 @@ def _render_master_brief(
             lines.append("")
         if gap_notes:
             lines += [
-                "### Priority Gaps & Open Questions (Multi-Model Audit)",
+                "### Priority Gaps & Open Questions",
                 "",
-                "| Type & Targets | Question / Blind Spot | Suggested Action |",
+                "| Source, Type & Targets | Question / Blind Spot | Suggested Action |",
                 "| --- | --- | --- |",
             ]
             for g in sorted(gap_notes, key=lambda x: str(x.get("note_id", ""))):
@@ -764,36 +1084,56 @@ def _render_master_brief(
                 qtxt = g.get("text") or g.get("question") or ""
                 act = g.get("suggested_action") or g.get("why_it_matters") or ""
                 lines.append(
-                    f"| **{_md_cell(kind)}** ({_md_cell(tgs)}) | {_md_cell(qtxt)} | {_md_cell(act)} |"
+                    f"| **{_author_badge(g)} {_md_cell(kind)}** ({_md_cell(tgs)}) | {_md_cell(qtxt)} | {_md_cell(act)} |"
                 )
             lines.append("")
 
     # Appendix C: Deterministic Study Validation Scorecard (+ scorecard figure if anchored here)
     if studies_audit:
+        show_ph_app = any(_has_parameter_health(studies_audit[sid]) for sid in studies_audit)
         lines += [
             "## Appendix C. Technical Study Validation & Reproducibility Scorecard",
             "",
         ]
         _emit_anchor("appendix_scorecard")
-        lines += [
-            "| Study (Wave) | Admission | Verify / CSV | ESS / R-hat | Holdout WAPE (Looks) | Open Pivotal |",
-            "| --- | --- | --- | --- | --- | --- |",
-        ]
+        if show_ph_app:
+            lines += [
+                "| Study (Wave) | Admission | Verify / CSV | ESS / R-hat | Holdout WAPE (Looks) | Open Pivotal | Parameter & Physics Health |",
+                "| --- | --- | --- | --- | --- | --- | --- |",
+            ]
+        else:
+            lines += [
+                "| Study (Wave) | Admission | Verify / CSV | ESS / R-hat | Holdout WAPE (Looks) | Open Pivotal |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
         for sid in sorted(studies_audit):
             a = studies_audit[sid]
+            ph = a.get("parameter_health") if isinstance(a.get("parameter_health"), dict) else {}
             wave = f" ({a['wave']})" if a.get("wave") else ""
-            ess = f"{a['posterior_ess']:.0f}" if a.get("posterior_ess") is not None else "n/a"
-            rhat = f"{a['posterior_rhat']:.3f}" if a.get("posterior_rhat") is not None else "n/a"
+            ess_val = a.get("posterior_ess") if a.get("posterior_ess") is not None else ph.get("ess_min")
+            rhat_val = a.get("posterior_rhat") if a.get("posterior_rhat") is not None else ph.get("rhat_max")
+            ess = f"{float(ess_val):.0f}" if ess_val is not None else "n/a"
+            rhat = f"{float(rhat_val):.3f}" if rhat_val is not None else "n/a"
             wape = f"{a['holdout_wape'] * 100:.1f}%" if a.get("holdout_wape") is not None else "n/a"
             looks = a.get("holdout_looks", "n/a")
             v_ok = "Pass" if a.get("verify_ok") else str(a.get("verify_ok"))
             c_ok = "Clean" if (a.get("scenarios") or {}).get("clean") else "Check"
             piv = a.get("open_pivotal_count")
             piv_s = "n/a" if piv is None else str(piv)
-            lines.append(
-                f"| `{_md_cell(sid)}`{wave} | {_md_cell(a.get('study_admission', 'n/a'))} | "
-                f"{v_ok} / {c_ok} | {ess} / {rhat} | {wape} ({looks}) | {piv_s} |"
-            )
+            adm = str(a.get("study_admission", "n/a"))
+            if is_study_quarantined(a):
+                adm = f"{adm} [QUARANTINED]"
+            if show_ph_app:
+                ph_cell = _md_cell(_format_parameter_health(a, include_convergence=False))
+                lines.append(
+                    f"| `{_md_cell(sid)}`{wave} | {_md_cell(adm)} | "
+                    f"{v_ok} / {c_ok} | {ess} / {rhat} | {wape} ({looks}) | {piv_s} | {ph_cell} |"
+                )
+            else:
+                lines.append(
+                    f"| `{_md_cell(sid)}`{wave} | {_md_cell(adm)} | "
+                    f"{v_ok} / {c_ok} | {ess} / {rhat} | {wape} ({looks}) | {piv_s} |"
+                )
         lines.append("")
 
     # Emit any remaining unplaced figures cleanly before Glossary
@@ -1416,6 +1756,7 @@ def publish_release(
     brief_stem: str = "READOUT_BRIEF",
     build_docx: bool = False,
     zip_out: Path | str | None = None,
+    strict_quarantine: bool = False,
 ) -> dict[str, Any]:
     """Validate ledger, render Evidence Packets + Master Brief (free-form or YAML) + styled DOCX/ZIP."""
     safe_stem = _safe_filename_stem(brief_stem, "brief_stem")
@@ -1494,6 +1835,7 @@ def publish_release(
         "| Claim ID | Theme | Origin | Confidence Tier | Headline / Claim | Packet |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
+    quarantined_index_rows: list[str] = []
     for cid in sorted(claims):
         safe_cid = _safe_filename_stem(cid, "claim_id")
         c = claims[cid]
@@ -1507,10 +1849,24 @@ def publish_release(
         release_files.append(pkt_path)
         badge = ORIGIN_BADGES.get(str(c.get("origin_tag", "")), "")
         tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
-        index_lines.append(
+        row_line = (
             f"| `{_md_cell(cid)}` | {_md_cell(c.get('theme', ''))} | {_md_cell(badge)} | "
             f"**{tier}** | {_md_cell(c.get('headline') or c['claim'])} | [{pkt_name}](evidence_packets/{pkt_name}) |"
         )
+        if c.get("tier") != "retracted" and not c.get("superseded_by") and is_claim_quarantined(c, studies_audit):
+            quarantined_index_rows.append(row_line)
+        else:
+            index_lines.append(row_line)
+    if quarantined_index_rows:
+        index_lines += [
+            "",
+            f"## {QUARANTINE_SECTION_TITLE}",
+            "",
+            "*Packets below rest on withheld/blocked studies or `exploratory_withheld` claims — retained for methodological diagnostics only.*",
+            "",
+            "| Claim ID | Theme | Origin | Status | Diagnostic Summary | Packet |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ] + quarantined_index_rows
     for stale_md in packets_dir.glob("*.md"):
         if stale_md.name not in expected_packet_names:
             stale_md.unlink()
@@ -1524,6 +1880,13 @@ def publish_release(
         if custom_brief_text is not None
         else _render_master_brief(ledger, studies_audit, narrative, figures_manifest)
     )
+    quarantine_warnings = audit_quarantine_compliance(ledger, studies_audit, brief_md=brief_md)
+    if strict_quarantine and quarantine_warnings:
+        raise ValueError(
+            "Cannot publish release — quarantined policy magnitude leaks detected:\n- "
+            + "\n- ".join(w["message"] for w in quarantine_warnings)
+        )
+
     brief_path = dest / f"{safe_stem}.md"
     brief_path.write_text(brief_md, encoding="utf-8")
     release_files.append(brief_path)
@@ -1560,6 +1923,15 @@ def publish_release(
         re.search(r"^#{1,3}\s+.*\b(References|Sources|Bibliography)\b", brief_md, re.MULTILINE | re.IGNORECASE)
     )
 
+    critiques_vals = list(ledger.get("critiques", {}).values())
+    notes_vals = list(ledger.get("notes", {}).values())
+    review_provenance = {
+        "human_critiques": sum(1 for c in critiques_vals if classify_author_type(c) == "human"),
+        "ai_critiques": sum(1 for c in critiques_vals if classify_author_type(c) != "human"),
+        "human_notes": sum(1 for n in notes_vals if classify_author_type(n) == "human"),
+        "ai_notes": sum(1 for n in notes_vals if classify_author_type(n) != "human"),
+    }
+
     return {
         "ok": True,
         "brief_mode": "freeform_md" if custom_brief_text is not None else "yaml_template",
@@ -1573,4 +1945,6 @@ def publish_release(
         "docx": str(docx_path) if docx_path else None,
         "zip": str(zip_path) if zip_path else None,
         "undefined_acronyms": undefined_acronyms,
+        "quarantine_warnings": quarantine_warnings,
+        "review_provenance": review_provenance,
     }
