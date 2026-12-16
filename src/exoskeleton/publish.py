@@ -816,6 +816,50 @@ def _render_master_brief(
             lines.append(f"| **{_md_cell(term)}** | {_md_cell(meaning)} |")
         lines.append("")
 
+    # Appendix E: References & Auditable Sources (studies + primary fact citations)
+    studies_map = ledger.get("studies", {})
+    facts_map = ledger.get("facts", {})
+    if studies_map or facts_map:
+        lines += ["## Appendix E. References & Auditable Sources", ""]
+        if studies_map:
+            lines += [
+                "### Computational & Analytical Studies Cited",
+                "",
+                "| Ref | Study ID | Wave / Engine | Setting | Status |",
+                "| --- | --- | --- | --- | --- |",
+            ]
+            for s_idx, sid in enumerate(sorted(studies_map), start=1):
+                st = studies_map[sid]
+                wave_eng = str(st.get("wave", ""))
+                if st.get("engine_version"):
+                    wave_eng = f"{wave_eng} ({st['engine_version']})".strip()
+                lines.append(
+                    f"| **[S{s_idx}]** | `{_md_cell(sid)}` | {_md_cell(wave_eng or 'n/a')} | "
+                    f"{_md_cell(st.get('setting', 'n/a'))} | {_md_cell(st.get('status', 'active'))} |"
+                )
+            lines.append("")
+        fact_refs: list[tuple[str, str]] = []
+        for fid in sorted(facts_map):
+            fobj = facts_map[fid]
+            cit = str(fobj.get("citation") or "").strip()
+            url = str(fobj.get("url") or fobj.get("doi") or "").strip()
+            if cit or url:
+                entry = cit
+                if url and url not in cit:
+                    link = f"https://doi.org/{url}" if (not url.startswith("http") and url.startswith("10.")) else url
+                    entry = f"{cit} ([Source]({link}))" if cit else f"[Source]({link})"
+                fact_refs.append((fid, entry))
+        if fact_refs:
+            lines += [
+                "### Primary Data, Trials & Literature Citations (from `facts.yaml`)",
+                "",
+                "| Fact ID | Primary Source & Identifier |",
+                "| --- | --- |",
+            ]
+            for fid, entry in fact_refs:
+                lines.append(f"| `{_md_cell(fid)}` | {_md_cell(entry)} |")
+            lines.append("")
+
     return "\n".join(lines).strip() + "\n"
 
 
@@ -1512,6 +1556,10 @@ def publish_release(
     if zip_out is not None:
         zip_path = build_release_zip(dest, zip_out, include_files=release_files)
 
+    has_references_section = bool(
+        re.search(r"^#{1,3}\s+.*\b(References|Sources|Bibliography)\b", brief_md, re.MULTILINE | re.IGNORECASE)
+    )
+
     return {
         "ok": True,
         "brief_mode": "freeform_md" if custom_brief_text is not None else "yaml_template",
@@ -1519,6 +1567,7 @@ def publish_release(
         "brief_md": str(brief_path),
         "index_md": str(index_path),
         "roadmap_md": str(roadmap_path) if roadmap_path else None,
+        "has_references_section": has_references_section,
         "n_packets": len(claims),
         "n_figures": len(figures_manifest),
         "docx": str(docx_path) if docx_path else None,
