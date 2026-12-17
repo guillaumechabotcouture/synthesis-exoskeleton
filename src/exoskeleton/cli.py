@@ -107,7 +107,7 @@ def main(argv: list[str] | None = None) -> int:
         choices=[*sorted(PRIMED_REVIEW_LENSES.keys()), "all"],
         help=(
             "Optional non-caging primed review lens "
-            "(physics_say_do | cross_study_logic | executive_quarantine | claim_skeptic | all)."
+            "(physics_say_do | cross_study_logic | executive_quarantine | claim_skeptic | editorial_polish | all)."
         ),
     )
     p_rev.add_argument(

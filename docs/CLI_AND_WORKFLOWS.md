@@ -96,7 +96,7 @@ Runs independent fresh-context multi-LLM critics in parallel isolated temporary 
 ```bash
 exoskeleton review [<draft.md>] \
   [--context <file1> <file2> ...] \
-  [--lens physics_say_do|cross_study_logic|executive_quarantine|claim_skeptic|all] \
+  [--lens physics_say_do|cross_study_logic|executive_quarantine|claim_skeptic|editorial_polish|all] \
   [--orthogonal-suite <provider[:model]>] [--offline] \
   [--bundle <inspectable_bundle_dir>] \
   [--print-prompt] [--prompt-out <prompt.md>] \
@@ -120,6 +120,10 @@ Non-caging orthogonal primed review lenses (`PRIMED_REVIEW_LENSES` / `ORTHOGONAL
 - `cross_study_logic` *(cross-study coherence)* — cross-study synthesis, physics-comparison & gap critic (sibling-study anomalies/contradictions, separating *in-silico modelable* next experiments from *empirical field-data gaps*, and missed high-value insights/figures).
 - `executive_quarantine` *(clarity & quarantine)* — skeptical executive reader & quarantine auditor (plain-language clarity, honest `human` vs. `ai_agent` labels, clickable provenance, zero leakage of withheld/blocked ICERs into policy headlines).
 - `claim_skeptic` *(external facts & headline claims; web-enabled by default in `--orthogonal-suite`)* — adversarial base-rate & external fact-checker targeting page-1 / carried-forward preamble claims, universal negatives (`0 of N`, `first`, `never`) verified programmatically rather than via top-`k` RAG, live external prior-art/DOI/surveillance checks, and headline-to-receipt arithmetic/unit verification.
+
+Recommended 2-phase quality-convergence loop:
+1. **Phase 1 — Truth & Quarantine Convergence:** Run all 4 orthogonal lenses in parallel (`--orthogonal-suite <provider>` or `--lens all`), patch every verified pivotal defect, and re-verify modified + page-1 claims until a pass finds `0` new pivotal errors.
+2. **Phase 2 — Post-Freeze Editorial & Visual-Layout Polish (`--lens editorial_polish`):** After factual patches freeze, run one dedicated fresh-context copy-editor pass to untangle patch-bloated sentences and narrow table cells, remove unexplained jargon, preserve strict numeric & quarantine invariance, and visually inspect rendered `.docx`/PDF pages before final release.
 
 ### `exoskeleton bundle` (`exo bundle`)
 Packages a self-contained, runnable, fail-closed hygiene-audited evidence bundle (`MANIFEST.json`, `AI_README.md` with honest human vs. AI provenance counts, `REPRODUCE.md`, `synthesis/`, and `studies/<study_id>/` including pure model code, outputs, audit JSONs, and safe non-sealed training data from `data_collected/` or `data/`). Strictly excludes secrets, sealed holdouts/redacted paths (`holdouts.csv`, `*rct_holdout*`, `raw_archives`, `local_redacted`, `withhold*`), caches (`__pycache__`, `.git`, `.pyc`, `.npz`, `.pkl`), oversized files (`> --max-data-file-mb`, default 15 MB), and sanitizes absolute local home paths.

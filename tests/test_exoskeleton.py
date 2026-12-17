@@ -1313,11 +1313,18 @@ def test_primed_review_lenses_and_plan_physics_human_signals(tmp_path: Path) -> 
         build_orthogonal_review_prompts,
     )
 
-    expected_lenses = {"physics_say_do", "executive_quarantine", "cross_study_logic", "claim_skeptic"}
+    expected_lenses = {
+        "physics_say_do",
+        "executive_quarantine",
+        "cross_study_logic",
+        "claim_skeptic",
+        "editorial_polish",
+    }
+    expected_orthogonal = {"physics_say_do", "executive_quarantine", "cross_study_logic", "claim_skeptic"}
     assert set(PRIMED_REVIEW_LENSES.keys()) == expected_lenses
-    assert set(ORTHOGONAL_REVIEW_LENSES) == expected_lenses
+    assert set(ORTHOGONAL_REVIEW_LENSES) == expected_orthogonal
 
-    # Orthogonal suite builds 4 distinct truth-surface specs and auto-enables web ONLY for claim_skeptic
+    # Orthogonal suite builds 4 Phase-1 truth-surface specs and auto-enables web ONLY for claim_skeptic
     suite_specs = build_orthogonal_critic_specs("codex", model="gpt-5", bundle_path="/tmp/b")
     assert [s.role for s in suite_specs] == list(ORTHOGONAL_REVIEW_LENSES)
     web_roles = {s.role for s in suite_specs if s.allow_web}
@@ -1326,8 +1333,10 @@ def test_primed_review_lenses_and_plan_physics_human_signals(tmp_path: Path) -> 
     assert all(not s.allow_web for s in offline_specs)
 
     suite_prompts = build_orthogonal_review_prompts(draft_text="Synthetic draft.", bundle_path="/tmp/b")
-    assert set(suite_prompts.keys()) == expected_lenses
+    assert set(suite_prompts.keys()) == expected_orthogonal
     assert "universal negatives" in suite_prompts["claim_skeptic"].lower()
+    ed_prompt = build_primed_review_prompt("editorial_polish", draft_text="Synthetic draft.")
+    assert "numeric & quarantine invariance" in ed_prompt.lower()
 
     # CLI `--lens all --prompt-out <dir>` writes all 4 orthogonal prompt files
     out_dir = tmp_path / "all_prompts"

@@ -181,8 +181,38 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, Any]] = {
             "overstated novelty claim you uncover, even outside items 1-4."
         ),
     },
+    "editorial_polish": {
+        "title": "Post-Freeze Executive Copy-Editor & Rendered-Page Layout Polisher",
+        "truth_surface": "prose_and_visual_layout",
+        "default_mode": "editorial_rewrite",
+        "default_allow_web": False,
+        "summary": (
+            "Phase-2 post-freeze copy-edit pass (after factual patches converge) that untangles patch-bloated "
+            "prose and crammed table cells, enforces numeric/quarantine invariance, and checks rendered DOCX/PDF pages."
+        ),
+        "priming_guidance": (
+            "Act as an elite executive science editor performing a Phase-2 post-freeze polish pass AFTER all "
+            "factual, code, and quarantine patches have landed. Treat the leads below as starting points — "
+            "NOT a rigid checklist — with one singular mission: make the document effortless, authoritative, "
+            "and crystal clear for a busy decision-maker without changing a single verified fact:\n"
+            "1. Untangle 'Frankenstein patch prose': rewrite paragraphs and narrow table cells bloated by "
+            "stacked parentheticals, nested brackets, or multi-round inline caveats into crisp, scannable prose "
+            "(keep executive table cells concise and move secondary nuances/ranges into bullets, notes, or chapters).\n"
+            "2. Eliminate unexplained jargon & residual acronyms: spell out or replace specialist terms on first "
+            "use and ensure every sentence explains *why it matters* before diving into technical detail.\n"
+            "3. Enforce strict numeric & quarantine invariance: NEVER alter, round away, or drop a verified "
+            "number, unit, confidence tier, or citation target — and NEVER pull quarantined appendix figures "
+            "back into headline chapters.\n"
+            "4. Visually inspect rendered pages (not just raw Markdown): after rebuilding `.docx`/PDF, inspect "
+            "rendered executive pages, key tables, and embedded figures for cramped cells, awkward page breaks, "
+            "widowed headings, or label collisions.\n"
+            "5. Open-ended editorial elevation: tighten pacing, transitions, and executive signposting anywhere "
+            "a senior reader's eye would snag."
+        ),
+    },
 }
 
+# Phase-1 orthogonal truth-surface lenses (run in parallel before Phase-2 `editorial_polish`)
 ORTHOGONAL_REVIEW_LENSES: tuple[str, ...] = (
     "physics_say_do",
     "cross_study_logic",
