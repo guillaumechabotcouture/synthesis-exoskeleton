@@ -1630,6 +1630,24 @@ def test_audit_blockers_burnin_fail_metrics_keys_zero_median_and_pivotal_parsing
     assert res4["parameter_health"]["burnin_check_status"] == "failed"
     assert res4["parameter_health"]["has_burnin_check"] is False
 
+    # v4.5 burnin_equilibrium schema: `non_stationary_justified: False` with `passed: True` MUST stay "passed"!
+    (st / "output" / "calibration.json").write_text(
+        json.dumps(
+            {
+                "burnin_equilibrium": {
+                    "burnin_stationarity_max_rel_drift": 0.004,
+                    "burnin_dt_matches_prod_dt": True,
+                    "non_stationary_justified": False,
+                    "passed": True,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    res5 = audit_study_dir(st, study_id="sim-edge")
+    assert res5["parameter_health"]["burnin_check_status"] == "passed"
+    assert res5["parameter_health"]["has_burnin_check"] is True
+
 
 def test_bundle_hygiene_allows_holdout_py_and_prose_slash_lists(tmp_path: Path) -> None:
     """Real-world smoke regression: model/holdout.py scorer code and prose 'all/home/work/school' must NOT false-positive."""

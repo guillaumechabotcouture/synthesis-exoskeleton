@@ -360,7 +360,15 @@ def _classify_burnin_value(val: Any, key_lower: str = "") -> str | None:
         return "logged"
     if isinstance(val, dict):
         saw_pass = False
-        for bk in ("passed", "ok", "converged", "stationary", "equilibrium_reached", "burnin_ok"):
+        for bk in (
+            "passed",
+            "ok",
+            "converged",
+            "stationary",
+            "equilibrium_reached",
+            "burnin_ok",
+            "burnin_dt_matches_prod_dt",
+        ):
             if bk in val:
                 bv = val[bk]
                 if bv is False:
@@ -425,7 +433,10 @@ def _inspect_burnin_metadata(cal: dict[str, Any]) -> tuple[bool, str | None]:
                 matched = True
             elif (
                 "stationar" in kl
-                and not any(excl in kl for excl in ("fold", "rolling", "wape"))
+                and not any(
+                    excl in kl
+                    for excl in ("fold", "rolling", "wape", "non_stationar", "nonstationar", "justified", "justification")
+                )
                 and not any(
                     p in ("rolling_origin", "memo_gates", "gates", "gate_table")
                     for p in parents
