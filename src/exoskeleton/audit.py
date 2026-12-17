@@ -1259,42 +1259,124 @@ def audit_studies_registry(studies_yaml: Path | str) -> dict[str, dict[str, Any]
     return results
 
 
+_INV_WORD_SCALE = {"thousand": "K", "million": "M", "billion": "B", "bn": "B", "trillion": "T"}
 _INV_CURRENCY_RE = re.compile(
-    r"(?:\$\s*|\bUSD\s+)([0-9][0-9,]*(?:\.[0-9]+)?)(?:\s*([kKmMbB])(?![A-Za-z]))?"
+    r"(?<![A-Za-z0-9_.])"
+    r"(?:(?P<sign1>(?<![0-9])[-−])?\s*(?:\$\s*|\bUSD\s+)(?P<sign2>[-−])?)"
+    r"(?P<num>[0-9][0-9,]*(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)"
+    r"(?:(?:\s*(?P<suf>[kKmMbBtT])(?![A-Za-z]))|(?:\s+(?P<word>thousand|million|billion|bn|trillion)\b))?",
+    re.IGNORECASE,
 )
-_INV_PERCENT_RE = re.compile(r"(?<![A-Za-z0-9_.])([0-9][0-9,]*(?:\.[0-9]+)?)\s*%")
-_INV_MULT_RE = re.compile(r"(?<![A-Za-z0-9_.])([0-9][0-9,]*(?:\.[0-9]+)?)\s*[x×](?![A-Za-z0-9_])")
+_INV_PERCENT_RANGE_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?P<sign1>(?<![0-9])[-−])?(?P<lo>[0-9][0-9,]*(?:\.[0-9]+)?)\s*[–—-]\s*"
+    r"(?P<sign2>[-−])?(?P<hi>[0-9][0-9,]*(?:\.[0-9]+)?)\s*%"
+)
+_INV_PERCENT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?P<sign>(?<![0-9])[-−])?(?P<num>[0-9][0-9,]*(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\s*%"
+)
+_INV_MULT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])(?P<sign>(?<![0-9])[-−])?(?P<num>[0-9][0-9,]*(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)\s*[x×](?![A-Za-z0-9_])"
+)
 _INV_NUM_CITE_RE = re.compile(r"\[(\d+(?:\s*(?:,|–|—|-)\s*\d+)*)\]")
 _INV_STUDY_CITE_RE = re.compile(r"\[(S\d+(?:\s*(?:,|–|—|-)\s*S?\d+)*)\]")
 _INV_LINK_DEF_RE = re.compile(r"^\s*\[\d+\]\s*:")
+_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+
+
+def _is_fence_toggle(line: str, active_fence: str | None) -> tuple[bool, str | None]:
+    """Track Markdown fenced code blocks (``` or ~~~) cleanly."""
+    m = _FENCE_RE.match(line)
+    if not m:
+        return False, active_fence
+    tok = m.group(1)
+    if active_fence is None:
+        return True, tok[0]
+    if tok[0] == active_fence:
+        return True, None
+    return False, active_fence
+
+
+def parse_single_markdown_image(line: str) -> tuple[str, str] | None:
+    """Parse a standalone Markdown image line `![caption](path)` with balanced brackets.
+
+    Allows nested brackets inside the caption (e.g., `![Figure 8. Note `[S20]` and [1].](fig.png)`),
+    while rejecting multiple images on a single line (`![A](a.png) ![B](b.png)`) so neither image
+    is ever silently dropped.
+    """
+    s = line.strip()
+    if not s.startswith("!["):
+        return None
+    n = len(s)
+    pos = 2
+    depth = 1
+    in_code = False
+    while pos < n:
+        ch = s[pos]
+        if ch == "`":
+            in_code = not in_code
+            pos += 1
+            continue
+        if not in_code:
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+        pos += 1
+    if depth != 0 or pos + 1 >= n or s[pos + 1] != "(":
+        return None
+    cap = s[2:pos].strip()
+    url_start = pos + 2
+    close_paren = s.find(")", url_start)
+    if close_paren == -1:
+        return None
+    if s[close_paren + 1 :].strip():
+        # Trailing content (e.g., a second image on the same line) is not a single standalone image
+        return None
+    rel = s[url_start:close_paren].strip()
+    if not rel or any(ws in rel for ws in (" ", "\t", "\n")):
+        return None
+    return cap, rel
 
 
 def _extract_invariance_tokens(md_text: str) -> tuple[set[str], set[str]]:
     """Extract normalized salient numeric tokens (currency, %, multipliers) and citation brackets."""
     numbers: set[str] = set()
     citations: set[str] = set()
-    in_code_fence = False
+    active_fence: str | None = None
 
     for raw_ln in (md_text or "").splitlines():
-        s = raw_ln.strip()
-        if s.startswith("```"):
-            in_code_fence = not in_code_fence
-            continue
-        if in_code_fence:
+        toggled, active_fence = _is_fence_toggle(raw_ln, active_fence)
+        if toggled or active_fence is not None:
             continue
 
         for m in _INV_CURRENCY_RE.finditer(raw_ln):
-            val = m.group(1).replace(",", "")
-            suf = (m.group(2) or "").upper()
-            numbers.add(f"${val}{suf}")
+            sign = "-" if (m.group("sign1") or m.group("sign2")) else ""
+            val = m.group("num").replace(",", "").lower()
+            suf = (m.group("suf") or "").upper()
+            if not suf and m.group("word"):
+                suf = _INV_WORD_SCALE.get(m.group("word").lower(), "")
+            numbers.add(f"{sign}${val}{suf}")
+
+        for m in _INV_PERCENT_RANGE_RE.finditer(raw_ln):
+            s1 = "-" if m.group("sign1") else ""
+            s2 = "-" if m.group("sign2") else ""
+            numbers.add(f"{s1}{m.group('lo').replace(',', '')}%")
+            numbers.add(f"{s2}{m.group('hi').replace(',', '')}%")
 
         for m in _INV_PERCENT_RE.finditer(raw_ln):
-            val = m.group(1).replace(",", "")
-            numbers.add(f"{val}%")
+            sign = "-" if m.group("sign") else ""
+            val = m.group("num").replace(",", "").lower()
+            numbers.add(f"{sign}{val}%")
 
         for m in _INV_MULT_RE.finditer(raw_ln):
-            val = m.group(1).replace(",", "")
-            numbers.add(f"{val}x")
+            sign = "-" if m.group("sign") else ""
+            val = m.group("num").replace(",", "").lower()
+            numbers.add(f"{sign}{val}x")
 
         if _INV_LINK_DEF_RE.match(raw_ln):
             continue
@@ -1320,14 +1402,14 @@ def _extract_invariance_tokens(md_text: str) -> tuple[set[str], set[str]]:
                 chunk = chunk.strip()
                 if not chunk:
                     continue
-                m_rng = re.fullmatch(r"S(\d+)\s*[–—-]\s*S?(\d+)", chunk)
+                m_rng = re.fullmatch(r"S?(\d+)\s*[–—-]\s*S?(\d+)", chunk)
                 if m_rng:
                     lo, hi = int(m_rng.group(1)), int(m_rng.group(2))
                     if 1 <= lo <= hi and (hi - lo) <= 50:
                         for n in range(lo, hi + 1):
                             citations.add(f"[S{n}]")
                 else:
-                    m_single = re.fullmatch(r"S(\d+)", chunk)
+                    m_single = re.fullmatch(r"S?(\d+)", chunk)
                     if m_single:
                         citations.add(f"[S{int(m_single.group(1))}]")
 
@@ -1342,8 +1424,12 @@ def check_numeric_invariance(
 ) -> dict[str, Any]:
     """Verify a prose polish pass neither dropped nor hallucinated salient numbers or citations.
 
-    When `allow_additions=True`, `ok` checks strictly that no verified numbers or citations were
-    dropped while still surfacing `added_numbers` / `added_citations` for targeted skeptic review.
+    Covers currency literals (with K/M/B/T and word scales), percentages (including ranges and
+    signs), multipliers (`2.4x`), and numeric/study citation brackets (`[1]`, `[S1]`). Plain
+    unqualified counts (`n=450`, `p<0.05`) and set-multiplicity duplicates are outside this
+    lightweight guard. When `allow_additions=True`, `ok` checks strictly that no verified
+    numbers or citations were dropped while still surfacing `added_numbers` / `added_citations`
+    for targeted skeptic review.
     """
     before_nums, before_cites = _extract_invariance_tokens(before_md)
     after_nums, after_cites = _extract_invariance_tokens(after_md)
@@ -1371,18 +1457,20 @@ def audit_document_structure(
     md_text: str,
     *,
     base_dir: Path | str | None = None,
+    allowed_files: set[Path] | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministic structural hygiene check for compiled Markdown briefs.
 
-    Catches recurring restructuring bugs automatically:
-      1. Duplicate headings (e.g., two `## Appendix E` sections).
+    Catches recurring restructuring bugs automatically (ignoring fenced code blocks):
+      1. Duplicate global `H1`/`H2` headings or duplicate `H3`/`H4` subheadings within a section.
       2. Non-sequential or duplicated `Figure N` captions (`1..K`).
-      3. Malformed `![...` image lines or missing referenced image files (when `base_dir` is given).
+      3. Malformed `![...` image lines, multi-image lines, unsafe/escaping paths, or missing files.
       4. Dangling `Chapter N`, `Appendix X`, or `Table N.M` references lacking a matching heading/label.
     """
     warnings: list[dict[str, Any]] = []
     lines = md_text.splitlines()
     base = Path(base_dir).resolve() if base_dir is not None else None
+    allowed_resolved = {Path(p).resolve() for p in allowed_files} if allowed_files is not None else None
 
     seen_top_headings: dict[str, int] = {}
     seen_scoped_headings: dict[tuple[str, int, str], int] = {}
@@ -1391,9 +1479,16 @@ def audit_document_structure(
     declared_chapters: set[int] = set()
     declared_appendices: set[str] = set()
     declared_tables: set[str] = set()
-    fig_nums: list[tuple[int, int]] = []
+    fig_nums: list[tuple[int, int, int | None]] = []
+    prose_lines: list[tuple[int, str]] = []
 
+    active_fence: str | None = None
     for lineno, raw in enumerate(lines, start=1):
+        toggled, active_fence = _is_fence_toggle(raw, active_fence)
+        if toggled or active_fence is not None:
+            continue
+        prose_lines.append((lineno, raw))
+
         s = raw.strip()
         m_h = re.match(r"^(#{1,4})\s+(.+)$", s)
         if m_h:
@@ -1449,47 +1544,113 @@ def audit_document_structure(
             declared_tables.add(m_tbl_decl.group(1))
 
         if s.startswith("!["):
-            m_img = re.match(r"^!\[(.*)\]\(([^)\s]+)\)\s*$", s)
-            if not m_img:
+            parsed_img = parse_single_markdown_image(s)
+            if parsed_img is None:
                 warnings.append(
                     {
                         "kind": "malformed_image",
                         "line": lineno,
-                        "message": f"Malformed Markdown image syntax on line {lineno}: {s[:80]}",
+                        "message": f"Malformed or multi-image Markdown line {lineno}: {s[:80]}",
                     }
                 )
             else:
-                cap, rel = m_img.group(1).strip(), m_img.group(2).strip()
-                m_fnum = re.match(r"^Figure\s+(\d+)\b", cap, re.IGNORECASE)
+                cap, rel = parsed_img
+                m_fnum = re.match(r"^Figure\s+(\d+)(?:\.(\d+))?\b", cap, re.IGNORECASE)
                 if m_fnum:
-                    fig_nums.append((lineno, int(m_fnum.group(1))))
+                    maj = int(m_fnum.group(1))
+                    mino = int(m_fnum.group(2)) if m_fnum.group(2) is not None else None
+                    fig_nums.append((lineno, maj, mino))
                 if base is not None:
-                    img_p = (base / rel).resolve()
-                    if not img_p.is_file():
+                    if "\x00" in rel or Path(rel).is_absolute():
                         warnings.append(
                             {
-                                "kind": "missing_image_file",
+                                "kind": "unsafe_image_path",
                                 "line": lineno,
-                                "message": f"Referenced figure file not found: '{rel}' (line {lineno}).",
+                                "message": f"Unsafe figure path '{rel}' on line {lineno}.",
                             }
                         )
+                    else:
+                        try:
+                            img_p = (base / rel).resolve()
+                        except (OSError, ValueError):
+                            warnings.append(
+                                {
+                                    "kind": "unsafe_image_path",
+                                    "line": lineno,
+                                    "message": f"Invalid figure path '{rel}' on line {lineno}.",
+                                }
+                            )
+                        else:
+                            if base not in img_p.parents and img_p != base:
+                                warnings.append(
+                                    {
+                                        "kind": "unsafe_image_path",
+                                        "line": lineno,
+                                        "message": f"Referenced figure escapes base directory: '{rel}' (line {lineno}).",
+                                    }
+                                )
+                            elif not img_p.is_file():
+                                warnings.append(
+                                    {
+                                        "kind": "missing_image_file",
+                                        "line": lineno,
+                                        "message": f"Referenced figure file not found: '{rel}' (line {lineno}).",
+                                    }
+                                )
+                            elif allowed_resolved is not None and img_p not in allowed_resolved:
+                                warnings.append(
+                                    {
+                                        "kind": "untracked_image_file",
+                                        "line": lineno,
+                                        "message": (
+                                            f"Referenced figure '{rel}' exists on disk but is not in the "
+                                            f"active release manifest (line {lineno})."
+                                        ),
+                                    }
+                                )
 
-    # Check sequential Figure 1..K numbering
+    # Check sequential Figure numbering (global 1..K, or chapter-scoped X.1..X.K when minor numbers are used)
     if fig_nums:
-        expected = list(range(1, len(fig_nums) + 1))
-        actual = [n for _, n in fig_nums]
-        if actual != expected:
-            warnings.append(
-                {
-                    "kind": "nonsequential_figures",
-                    "line": fig_nums[0][0],
-                    "message": f"Figure numbering is {actual}, expected sequential {expected}.",
-                }
-            )
+        has_minor = any(mino is not None for _, _, mino in fig_nums)
+        if not has_minor:
+            expected = list(range(1, len(fig_nums) + 1))
+            actual = [maj for _, maj, _ in fig_nums]
+            if actual != expected:
+                warnings.append(
+                    {
+                        "kind": "nonsequential_figures",
+                        "line": fig_nums[0][0],
+                        "message": f"Figure numbering is {actual}, expected sequential {expected}.",
+                    }
+                )
+        else:
+            by_chapter: dict[int, list[tuple[int, int]]] = {}
+            for ln_no, maj, mino in fig_nums:
+                if mino is None:
+                    warnings.append(
+                        {
+                            "kind": "nonsequential_figures",
+                            "line": ln_no,
+                            "message": f"Mixed global 'Figure {maj}' and chapter-scoped 'Figure X.Y' numbering.",
+                        }
+                    )
+                else:
+                    by_chapter.setdefault(maj, []).append((ln_no, mino))
+            for maj, items in by_chapter.items():
+                exp_min = list(range(1, len(items) + 1))
+                act_min = [m for _, m in items]
+                if act_min != exp_min:
+                    warnings.append(
+                        {
+                            "kind": "nonsequential_figures",
+                            "line": items[0][0],
+                            "message": f"Chapter {maj} figure numbering is {act_min}, expected sequential {exp_min}.",
+                        }
+                    )
 
-    # Cross-reference checks (only when matching heading types exist in the document)
+    # Cross-reference checks across non-fenced prose lines only
     if declared_chapters:
-        for lineno, raw in enumerate(lines, start=1):
+        for lineno, raw in prose_lines:
             for m in re.finditer(r"\bChapter\s+(\d+)\b", raw):
                 cnum = int(m.group(1))
                 if cnum not in declared_chapters:
@@ -1502,7 +1663,7 @@ def audit_document_structure(
                     )
 
     if declared_appendices:
-        for lineno, raw in enumerate(lines, start=1):
+        for lineno, raw in prose_lines:
             for m in re.finditer(r"\bAppendix\s+([A-Z])\b", raw):
                 altr = m.group(1)
                 if altr not in declared_appendices:
@@ -1514,12 +1675,14 @@ def audit_document_structure(
                         }
                     )
 
-    # Check referenced `Table X.Y` have matching declared captions (only when tables exist)
+    # Check referenced `Table X.Y` have matching declared captions (strip ONLY the leading declaration prefix)
     referenced_tables: dict[str, int] = {}
-    for lineno, raw in enumerate(lines, start=1):
-        if re.match(r"^\s*(?:#{1,4}\s+|\*{1,2})Table\s+(\d+\.\d+)\b", raw):
-            continue
-        for m in re.finditer(r"\bTable\s+(\d+\.\d+)\b", raw):
+    for lineno, raw in prose_lines:
+        scan_text = raw
+        m_decl = re.match(r"^\s*(?:#{1,4}\s+|\*{1,2})Table\s+(\d+\.\d+)\b", raw)
+        if m_decl:
+            scan_text = raw[m_decl.end() :]
+        for m in re.finditer(r"\bTable\s+(\d+\.\d+)\b", scan_text):
             tid = m.group(1)
             referenced_tables.setdefault(tid, lineno)
     for tid, lineno in sorted(referenced_tables.items()):

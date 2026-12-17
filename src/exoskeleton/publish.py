@@ -38,6 +38,7 @@ from exoskeleton.audit import (
     audit_quarantine_compliance,
     is_claim_quarantined,
     is_study_quarantined,
+    parse_single_markdown_image,
 )
 from exoskeleton.ledger import (
     classify_author_type,
@@ -1552,12 +1553,39 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
         hl.append(run_el)
         p._p.append(hl)
 
+    _MD_LINK_RE = re.compile(r"\[([^\]\n]{1,300})\]\(([^)\s]+)\)")
+    _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
+
+    def _split_br_outside_code(text: str) -> list[str]:
+        """Split on `<br>` / `<br/>` tags ONLY outside backtick inline code spans."""
+        parts: list[str] = []
+        buf: list[str] = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            if text[pos] == "`":
+                end_code = text.find("`", pos + 1)
+                if end_code != -1:
+                    buf.append(text[pos : end_code + 1])
+                    pos = end_code + 1
+                    continue
+            if text[pos] == "<":
+                m_br = _BR_RE.match(text, pos)
+                if m_br:
+                    parts.append("".join(buf))
+                    buf.clear()
+                    pos = m_br.end()
+                    continue
+            buf.append(text[pos])
+            pos += 1
+        parts.append("".join(buf))
+        return parts
+
     # Tokenize inline code (`...`) FIRST so `*` inside `2*` or `model/*.py` never breaks italics.
     def _find_closing_marker(s: str, start: int, marker: str) -> int:
-        """Find closing `marker` (`**` or `*`) outside backtick code spans."""
+        """Find closing `marker` (`**` or `*`) outside backtick code spans, handling nested `***`."""
         pos = start
         n = len(s)
-        mlen = len(marker)
         while pos < n:
             if s[pos] == "`":
                 end_code = s.find("`", pos + 1)
@@ -1565,15 +1593,25 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
                     return -1
                 pos = end_code + 1
                 continue
-            if marker == "*" and s[pos : pos + 2] == "**":
-                # Skip double-star when hunting single-star italic closer
-                pos += 2
+            if s[pos] == "*":
+                run_end = pos
+                while run_end < n and s[run_end] == "*":
+                    run_end += 1
+                run_len = run_end - pos
+                if marker == "**":
+                    if run_len == 2:
+                        return pos
+                    if run_len >= 3:
+                        # Leave leading `*` inside so `**bold *ital***` closes inner `*` first!
+                        return run_end - 2
+                else:
+                    if run_len == 1 and pos > start and not s[pos - 1].isspace():
+                        return pos
+                    if run_len >= 3 and pos > start and not s[pos - 1].isspace():
+                        # Leave leading `**` inside so `*ital **bold***` closes inner `**` first!
+                        return run_end - 1
+                pos = run_end
                 continue
-            if s[pos : pos + mlen] == marker:
-                if marker == "*" and pos > start and s[pos - 1] == "*":
-                    pos += 1
-                    continue
-                return pos
             pos += 1
         return -1
 
@@ -1637,9 +1675,9 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
                     )
                     pos = end_code + 1
                     continue
-            # 2. Markdown link [label](url)
+            # 2. Markdown link [label](url) (bounded, zero-slice match)
             if ch == "[":
-                m_lnk = re.match(r"\[([^\]]+)\]\(([^)\s]+)\)", seg[pos:])
+                m_lnk = _MD_LINK_RE.match(seg, pos)
                 if m_lnk:
                     _flush()
                     lbl, href = m_lnk.group(1), m_lnk.group(2).strip()
@@ -1647,7 +1685,7 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
                         _add_hyperlink(p, lbl, href, base_pt)
                     else:
                         _emit_text_run(p, lbl, base_pt, link_blue, bold=True, italic=italic)
-                    pos += m_lnk.end()
+                    pos = m_lnk.end()
                     continue
             # 3. Bold (**...**) — supports nested *italic* and `code` inside
             if seg[pos : pos + 2] == "**":
@@ -1685,7 +1723,7 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
         bold_default: bool = False,
         italic_default: bool = False,
     ) -> None:
-        segments = re.split(r"<br\s*/?>", text, flags=re.IGNORECASE)
+        segments = _split_br_outside_code(text)
         for seg_idx, seg in enumerate(segments):
             if seg_idx > 0:
                 p.add_run().add_break()
@@ -1763,14 +1801,7 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
                 if r_idx == 0:
                     p.paragraph_format.keep_with_next = True
                     _shade_cell(cell, "16325C")
-                    clean_h = _strip_md_links_and_markup(val)
-                    r = p.add_run(clean_h)
-                    r.bold, r.font.name, r.font.size, r.font.color.rgb = (
-                        True,
-                        "Calibri",
-                        Pt(font_pt),
-                        RGBColor(0xFF, 0xFF, 0xFF),
-                    )
+                    _add_runs(p, val, base_pt=font_pt, color=RGBColor(0xFF, 0xFF, 0xFF), bold_default=True)
                 else:
                     if r_idx % 2 == 0:
                         _shade_cell(cell, "F3F6FA")
@@ -1808,17 +1839,47 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
             i += 1
             continue
 
-        m_img = re.match(r"^!\[(.*)\]\(([^)\s]+)\)\s*$", s)
-        if m_img:
-            cap, rel = m_img.group(1).strip(), m_img.group(2).strip()
-            img_p = (base_dir / rel).resolve()
-            if img_p.is_file() and (base_dir in img_p.parents or img_p == base_dir):
-                p_img = _para(doc, 5, 2, align=WD_ALIGN_PARAGRAPH.CENTER, line_sp=1.0)
-                p_img.paragraph_format.keep_with_next = True
-                p_img.add_run().add_picture(str(img_p), width=Inches(6.75))
-                if cap:
-                    p_cap = _para(doc, 0, 7, align=WD_ALIGN_PARAGRAPH.CENTER, line_sp=1.08)
-                    _add_runs(p_cap, cap, base_pt=8.5, color=muted, italic_default=True)
+        if s.startswith(("```", "~~~")):
+            fence_char = s[0]
+            code_lines: list[str] = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith(fence_char * 3):
+                code_lines.append(lines[i])
+                i += 1
+            if i < len(lines):
+                i += 1  # consume closing fence
+            if code_lines:
+                p_code = _para(doc, 3, 5, line_sp=1.05)
+                p_code.paragraph_format.left_indent = Inches(0.18)
+                pPr = p_code._p.get_or_add_pPr()
+                pPr.append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="F3F6FA"/>'))
+                _emit_text_run(
+                    p_code,
+                    "\n".join(code_lines),
+                    base_pt=8.4,
+                    color=slate,
+                    bold=False,
+                    italic=False,
+                    is_code=True,
+                )
+            continue
+
+        parsed_img = parse_single_markdown_image(s) if s.startswith("![") else None
+        if parsed_img is not None:
+            cap, rel = parsed_img
+            if "\x00" not in rel and not Path(rel).is_absolute():
+                try:
+                    img_p = (base_dir / rel).resolve()
+                except (OSError, ValueError):
+                    img_p = None
+                if img_p is not None and img_p.is_file() and (base_dir in img_p.parents or img_p == base_dir):
+                    p_img = _para(doc, 5, 2, align=WD_ALIGN_PARAGRAPH.CENTER, line_sp=1.0)
+                    if cap:
+                        p_img.paragraph_format.keep_with_next = True
+                    p_img.add_run().add_picture(str(img_p), width=Inches(6.75))
+                    if cap:
+                        p_cap = _para(doc, 0, 7, align=WD_ALIGN_PARAGRAPH.CENTER, line_sp=1.08)
+                        _add_runs(p_cap, cap, base_pt=8.5, color=muted, italic_default=True)
             i += 1
             continue
 
@@ -1914,13 +1975,22 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
             para_lines.append(nxt)
             i += 1
         p_body = _para(doc, 2, 4, line_sp=1.12)
-        # Keep short table-title/lead-in paragraphs attached to the Markdown table directly below them
+        # Keep short table-title/lead-in paragraphs attached only to genuine Markdown tables below them
         j = i
         while j < len(lines) and not lines[j].strip():
             j += 1
-        if j < len(lines) and lines[j].strip().startswith("|") and len(para_lines) <= 2:
-            p_body.paragraph_format.keep_with_next = True
-        _add_runs(p_body, " ".join(para_lines), base_pt=9.8, color=dark)
+        joined_para = " ".join(para_lines)
+        if (
+            j + 1 < len(lines)
+            and lines[j].strip().startswith("|")
+            and lines[j + 1].strip().startswith("|")
+            and len(para_lines) <= 2
+            and len(joined_para) <= 240
+        ):
+            sep_cells = _split_md_table_row(lines[j + 1])
+            if sep_cells and all(re.fullmatch(r":?-+:?", c.replace(" ", "")) for c in sep_cells if c):
+                p_body.paragraph_format.keep_with_next = True
+        _add_runs(p_body, joined_para, base_pt=9.8, color=dark)
 
     docx_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(docx_path))
@@ -2008,6 +2078,15 @@ def _load_figures_manifest(
     entries: list[dict[str, str]] = []
     seen: set[str] = set()
 
+    fdir_resolved = figures_dir.resolve()
+
+    def _is_contained_file(p: Path) -> bool:
+        try:
+            rp = p.resolve()
+        except (OSError, ValueError):
+            return False
+        return rp.is_file() and (fdir_resolved in rp.parents or rp == fdir_resolved)
+
     if manifest_file.is_file():
         raw = json.loads(manifest_file.read_text(encoding="utf-8"))
         if isinstance(raw, list):
@@ -2015,7 +2094,7 @@ def _load_figures_manifest(
                 if not isinstance(item, dict) or not item.get("filename"):
                     continue
                 fname = _safe_filename_stem(str(item["filename"]), "figure filename")
-                if not (figures_dir / fname).is_file():
+                if not _is_contained_file(figures_dir / fname):
                     continue
                 seen.add(fname)
                 ent: dict[str, str] = {
@@ -2032,7 +2111,7 @@ def _load_figures_manifest(
                 entries.append(ent)
 
     for img in sorted(figures_dir.glob("*.png")):
-        if img.name in seen:
+        if img.name in seen or not _is_contained_file(img):
             continue
         ent = {
             "filename": img.name,
@@ -2220,6 +2299,12 @@ def publish_release(
         roadmap_path.write_text(format_roadmap_markdown(ns_doc), encoding="utf-8")
         release_files.append(roadmap_path)
 
+    structure_warnings = audit_document_structure(
+        brief_md,
+        base_dir=dest,
+        allowed_files=set(release_files),
+    )
+
     zip_path: Path | None = None
     if zip_out is not None:
         zip_path = build_release_zip(dest, zip_out, include_files=release_files)
@@ -2228,7 +2313,6 @@ def publish_release(
         re.search(r"^#{1,3}\s+.*\b(References|Sources|Bibliography)\b", brief_md, re.MULTILINE | re.IGNORECASE)
     )
 
-    structure_warnings = audit_document_structure(brief_md, base_dir=dest)
     review_provenance = summarize_review_provenance(ledger)
 
     return {

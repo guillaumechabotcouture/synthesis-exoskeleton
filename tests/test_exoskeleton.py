@@ -1321,6 +1321,7 @@ def test_primed_review_lenses_and_plan_physics_human_signals(tmp_path: Path) -> 
         "cross_study_logic",
         "claim_skeptic",
         "cold_reader",
+        "writing_teacher",
         "editorial_polish",
     }
     expected_orthogonal = {"physics_say_do", "executive_quarantine", "cross_study_logic", "claim_skeptic"}
@@ -2420,6 +2421,244 @@ def test_audit_document_structure_catches_duplicates_and_dangling_refs(tmp_path:
     dup_h3 = good_md + "\n### Same-Chapter Sub\n### Same-Chapter Sub\n"
     dup_warns = audit_document_structure(dup_h3, base_dir=tmp_path)
     assert len(dup_warns) == 1 and dup_warns[0]["kind"] == "duplicate_heading"
+
+
+def test_multi_llm_code_review_regressions_docx_audit_invariance_and_questions(tmp_path: Path) -> None:
+    """Regressions from cross-family code review: nested `***`, `<br>` in code, signed invariance, fenced audit, indirect quarantine."""
+    import base64
+    from docx import Document
+    from exoskeleton.audit import audit_document_structure, check_numeric_invariance
+    from exoskeleton.publish import compile_docx
+    from exoskeleton.questions import load_questions, validate_questions
+
+    # 1. DOCX inline parser: adjacent `**bold *ital***`, `*ital **bold***`, `<br>` inside backticks, header `x*y`
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    (tmp_path / "figures").mkdir()
+    (tmp_path / "figures/a.png").write_bytes(png_bytes)
+    (tmp_path / "figures/b.png").write_bytes(png_bytes)
+
+    md_p = tmp_path / "nested.md"
+    md_p.write_text(
+        "\n".join(
+            [
+                "# Nested Test",
+                "",
+                "Case A: **bold *ital*** and Case B: *ital **bold*** and literal `<br>` tag.",
+                "",
+                "| Metric `x*y` | Value |",
+                "| --- | --- |",
+                "| R1 | 10 |",
+                "",
+                "Not a table caption:",
+                "| lonely pipe line without separator",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    out_docx = tmp_path / "nested.docx"
+    compile_docx(md_p, out_docx)
+    doc = Document(str(out_docx))
+    p_nested = [p for p in doc.paragraphs if "Case A:" in p.text][0]
+    assert "*" not in p_nested.text and "`" not in p_nested.text
+    assert "<br>" in p_nested.text
+    # Verify actual XML run formatting: `ital` inside Case A and `bold` inside Case B are BOTH bold+italic!
+    bi_runs = [r.text for r in p_nested.runs if r.bold and r.italic]
+    assert "ital" in bi_runs and "bold" in bi_runs
+    # Header cell preserves `x*y` cleanly instead of stripping `*`
+    assert "x*y" in doc.tables[0].rows[0].cells[0].text
+    # Lonely pipe line must NOT set keep_with_next on preceding paragraph
+    p_not_tbl = [p for p in doc.paragraphs if "Not a table caption" in p.text][0]
+    assert p_not_tbl.paragraph_format.keep_with_next is not True
+
+    # 2. Signed numeric invariance, scientific notation, word scales, [S1, 2], and allow_additions=True
+    assert check_numeric_invariance("Drop -12% today", "Rise +12% today")["ok"] is False
+    assert check_numeric_invariance("Rate 1e-3% baseline", "Rate 2e-3% baseline")["ok"] is False
+    assert check_numeric_invariance("Cost $1.2 million", "Cost $1.2 billion")["ok"] is False
+    assert check_numeric_invariance("See [S1, 2].", "See [S1].")["ok"] is False
+    assert check_numeric_invariance("Cost $10M", "Cost $10M and $5M", allow_additions=True)["ok"] is True
+    assert check_numeric_invariance("Cost $10M", "Cost $5M", allow_additions=True)["ok"] is False
+
+    # 3. Structural audit: skips code fences, rejects multi-image lines, catches escaping paths & inline dangling tables
+    fenced_md = "\n".join(
+        [
+            "# Clean Title",
+            "## Chapter 1. Real",
+            "```markdown",
+            "## Chapter 1. Real",
+            "![Figure 9. Example](figures/does_not_exist.png)",
+            "See Chapter 99.",
+            "```",
+            "![Figure 1](figures/a.png) ![Figure 2](figures/b.png)",
+            "![Figure 2](../outside.png)",
+            "**Table 1.1.** Summary (also see Table 9.9).",
+        ]
+    )
+    warns = audit_document_structure(fenced_md, base_dir=tmp_path)
+    kinds = {w["kind"] for w in warns}
+    assert "duplicate_heading" not in kinds
+    assert "dangling_chapter_ref" not in kinds
+    assert "malformed_image" in kinds
+    assert "unsafe_image_path" in kinds
+    assert "missing_table_caption" in kinds
+
+    # 4. questions.py: fail-closed YAML, indirect pivotal study critique, superseded claim, bare critique, true cycle members
+    q_bad_yaml = tmp_path / "bad_q.yaml"
+    q_bad_yaml.write_text("questions: false\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_questions(q_bad_yaml)
+    q_typo = tmp_path / "typo_q.yaml"
+    q_typo.write_text("questionz: []\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        load_questions(q_typo)
+
+    ldir = tmp_path / "q_reg_ledger"
+    ldir.mkdir()
+    _write_synthetic_ledger(ldir)
+    # Add a model-only claim C_MOD backed solely by sim-01, a superseded claim C_SUP, and an open pivotal critique on sim-01
+    claims_d = yaml.safe_load((ldir / "claims.yaml").read_text(encoding="utf-8"))
+    claims_d["claims"].append(
+        {"claim_id": "C_MOD", "claim": "Model-only claim", "tier": "directional", "supported_by_studies": ["sim-01"]}
+    )
+    claims_d["claims"].append(
+        {"claim_id": "C_SUP", "claim": "Old claim", "tier": "directional", "superseded_by": "C1"}
+    )
+    (ldir / "claims.yaml").write_text(yaml.safe_dump(claims_d), encoding="utf-8")
+    crits_d = yaml.safe_load((ldir / "critiques.yaml").read_text(encoding="utf-8"))
+    crits_d["critiques"].append(
+        {
+            "critique_id": "CR_PIV_S1",
+            "severity": "pivotal",
+            "status": "evidence_limited",
+            "targets": ["sim-01"],
+            "summary": "Unresolved pivotal defect on sim-01.",
+        }
+    )
+    (ldir / "critiques.yaml").write_text(yaml.safe_dump(crits_d), encoding="utf-8")
+    ledger = load_ledger(ldir)
+
+    q_reg = tmp_path / "q_reg.yaml"
+    q_reg.write_text(
+        yaml.safe_dump(
+            {
+                "questions": [
+                    {
+                        "question_id": "QA",
+                        "depends_on": ["QB"],
+                        "question": "Cycle A",
+                        "evidence_strong": ["C_MOD"],
+                        "answer_status": "settled",
+                    },
+                    {
+                        "question_id": "QB",
+                        "depends_on": ["QA"],
+                        "question": "Cycle B",
+                        "evidence_strong": ["C_SUP"],
+                        "answer_status": "settled",
+                    },
+                    {
+                        "question_id": "QC",
+                        "depends_on": ["QA"],
+                        "question": "Downstream blocked C (not in cycle)",
+                        "evidence_strong": ["CR_PIV_S1"],
+                        "answer_status": "settled",
+                    },
+                    {
+                        "question_id": "QD",
+                        "question": "Bad YAML bool status",
+                        "evidence_strong": ["F1"],
+                        "answer_status": False,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    vres = validate_questions(load_questions(q_reg), ledger)
+    assert vres["ok"] is False
+    # True cycle members are ONLY QA & QB (not downstream QC!)
+    assert vres["cycle_qids"] == ["QA", "QB"]
+    assert any("C_MOD" in e and "pivotal critique" in e for e in vres["errors"])
+    assert any("C_SUP" in e and "superseded" in e for e in vres["errors"])
+    assert any("CR_PIV_S1" in e and "cannot serve" in e for e in vres["errors"])
+    assert any("non-string answer_status" in e for e in vres["errors"])
+    # Superseded C_SUP must NOT show up as an active orphan
+    assert "C_SUP" not in vres["orphan_claims"]
+
+    # 5. Claude Opus unique catches: range invariance (10-20% -> 15-20%), chapter-scoped Figure 1.1/1.2/2.1,
+    #    parent-child contiguity (P1 -> C1 -> P2), YAML 1.1 `still_unknown: No`, missing studies_audit warning, DOCX fences
+    assert check_numeric_invariance("Range 10–20% gain", "Range 15–20% gain")["ok"] is False
+    ch_fig_md = "\n".join(
+        [
+            "# Title",
+            "## Chapter 1. One",
+            "![Figure 1.1. First](figures/a.png)",
+            "![Figure 1.2. Second](figures/b.png)",
+            "## Chapter 2. Two",
+            "![Figure 2.1. Third](figures/a.png)",
+        ]
+    )
+    assert audit_document_structure(ch_fig_md, base_dir=tmp_path) == []
+
+    q_parent = tmp_path / "q_parent.yaml"
+    q_parent.write_text(
+        yaml.safe_dump(
+            {
+                "questions": [
+                    {
+                        "question_id": "P1",
+                        "question": "Parent 1",
+                        "known_before": "Known",
+                        "approach": "Method",
+                        "still_unknown": False,  # YAML 1.1 `No` coercion!
+                        "evidence_strong": ["sim-01"],
+                        "answer_status": "directional",
+                    },
+                    {
+                        "question_id": "P2",
+                        "question": "Parent 2",
+                        "known_before": "Known",
+                        "approach": "Method",
+                        "still_unknown": "None",
+                        "evidence_strong": ["F1"],
+                        "answer_status": "settled",
+                    },
+                    {
+                        "question_id": "C1",
+                        "parent_id": "P1",
+                        "question": "Child of P1",
+                        "known_before": "Known",
+                        "approach": "Method",
+                        "still_unknown": "None",
+                        "evidence_strong": ["F2"],
+                        "answer_status": "settled",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    qdoc_p = load_questions(q_parent)
+    vp = validate_questions(qdoc_p, ledger, studies_audit={})  # sim-01 missing from studies_audit!
+    assert vp["presentation_order"] == ["P1", "C1", "P2"]
+    assert any("sim-01" in w and "no entry in studies_audit" in w for w in vp["warnings"])
+    assert not any("missing 'still_unknown'" in w for w in vp["warnings"])
+    from exoskeleton.questions import compile_argument_outline
+
+    out_p = compile_argument_outline(qdoc_p, ledger, studies_audit={}, validation=vp)
+    assert "### 2. C1: Child of P1" in out_p
+    assert "- **Still Unknown / Flip Triggers:** No" in out_p
+
+    # DOCX fenced code block stays monospace code (not parsed as heading/bullet!)
+    fence_md = tmp_path / "fence.md"
+    fence_md.write_text("# Doc\n\n```python\n# not a heading\nx = 1\n```\n", encoding="utf-8")
+    fence_docx = tmp_path / "fence.docx"
+    compile_docx(fence_md, fence_docx)
+    fdoc = Document(str(fence_docx))
+    code_paras = [p for p in fdoc.paragraphs if "# not a heading" in p.text]
+    assert code_paras and code_paras[0].runs[0].font.name == "Menlo"
 
 
 

@@ -223,6 +223,35 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, Any]] = {
             "as a structured table, timeline, or figure."
         ),
     },
+    "writing_teacher": {
+        "title": "Cross-Family Scientific Writing Coach (Prose Craft, Flow & Signal-to-Density)",
+        "truth_surface": "prose_craft_and_attention_hierarchy",
+        "default_mode": "main_text_only",
+        "default_allow_web": False,
+        "summary": (
+            "Teaches prose craft rather than checking arithmetic: diagnoses buried leads, stacked "
+            "parentheticals, table-prose duplication, inflated rhetorical verbs, and internal "
+            "pipeline jargon, returning concrete before/after examples and reusable craft rules."
+        ),
+        "priming_guidance": (
+            "Act as a senior scientific journal editor and dedicated writing teacher (trained in Gopen & Swan's "
+            "Science of Scientific Writing and Joseph Williams's Style: Lessons in Clarity and Grace) reading ONLY "
+            "the Main Paper. Prefer running this lens on a DIFFERENT frontier model family than the drafter. "
+            "Treat these five craft axes as starting leads — NOT a rigid checklist:\n"
+            "1. Reader sequence of understanding & given-to-new flow: flag buried leads, premature jargon dumps "
+            "before need, and paragraphs that introduce unfamiliar numbers before establishing the comparison axis.\n"
+            "2. Signal-to-density ratio: flag sentences attempting too many intellectual tasks at once (nested "
+            "qualifications, stacked parentheticals, numerical inventories) and show a crisp before/after.\n"
+            "3. Visual-prose choreography (one primary home per number): flag paragraphs that merely read adjacent "
+            "tables or figures aloud rather than explaining why the pattern matters or what could change the answer.\n"
+            "4. Calibrated rhetorical verbs: distinguish direct observation ('measured'), accounting ('requires'), "
+            "conditional model projection ('projected'), compatibility ('compatible with'), and funding judgment "
+            "('we recommend'); trim emphatic bloat ('proved', 'decisive', 'impossible') when numbers speak louder.\n"
+            "5. Reader-facing voice over internal machinery: flag pipeline jargon, workflow labels, and mechanical "
+            "navigation scaffolding ('What this unlocks', bare study codes) that can be replaced by natural "
+            "scientific transitions and concrete institutional explanations."
+        ),
+    },
     "editorial_polish": {
         "title": "Post-Freeze Executive Copy-Editor & Rendered-Page Layout Polisher",
         "truth_surface": "prose_and_visual_layout",
@@ -631,16 +660,24 @@ def _build_cli_command(critic: CriticSpec) -> list[str]:
                 "--tools=WebSearch,WebFetch",
                 "--allowedTools=WebSearch,WebFetch",
                 "--disallowedTools=Write,Edit,Bash,Read,Glob,Grep",
+                "--output-format",
+                "text",
+                "--no-session-persistence",
             ]
         else:
             cmd = [
                 "claude",
                 "--print",
                 "--permission-mode=bypassPermissions",
+                "--tools=",
                 "--disallowedTools=Write,Edit,Bash,WebFetch,WebSearch,Read,Glob,Grep",
+                "--output-format",
+                "text",
+                "--no-session-persistence",
             ]
         if critic.model:
             cmd += ["--model", critic.model]
+        cmd.append("--")
         return cmd
 
     if provider == "codex":

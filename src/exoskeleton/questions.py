@@ -16,6 +16,7 @@ fundamental unit of scientific work:
 
 from __future__ import annotations
 
+import heapq
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,16 @@ VALID_ANSWER_STATUSES = {
     "contested_in_silico",
     "empirical_gap",
 }
+_ACTIVE_PIVOTAL_STATUSES = {"open", "dissent", "evidence_limited"}
+
+
+def _as_text(val: Any) -> str:
+    """Safely convert YAML scalar to collapsed single-line text without losing YAML 1.1 `Yes`/`No` booleans."""
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "Yes" if val else "No"
+    return " ".join(str(val).split())
 
 
 def _as_str_list(val: Any) -> list[str]:
@@ -38,7 +49,7 @@ def _as_str_list(val: Any) -> list[str]:
         s = val.strip()
         return [s] if s else []
     if isinstance(val, list):
-        return [str(x).strip() for x in val if str(x).strip()]
+        return [str(x).strip() for x in val if x is not None and str(x).strip()]
     return [str(val).strip()]
 
 
@@ -47,13 +58,17 @@ def load_questions(questions_yaml: Path | str) -> dict[str, Any]:
     path = Path(questions_yaml)
     if not path.is_file():
         raise FileNotFoundError(f"Questions file does not exist: {path}")
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if raw is None:
+        raise ValueError(f"{path}: empty YAML file (expected mapping with 'questions' or non-empty list)")
     if isinstance(raw, list):
         items = raw
         supplement_ids: list[str] = []
         meta: dict[str, Any] = {}
     elif isinstance(raw, dict):
-        items = raw.get("questions") or []
+        if "questions" not in raw:
+            raise ValueError(f"{path}: mapping must contain a 'questions' key")
+        items = raw["questions"]
         supplement_ids = _as_str_list(raw.get("supplement_ids"))
         meta = {k: v for k, v in raw.items() if k not in ("questions", "supplement_ids")}
     else:
@@ -66,8 +81,14 @@ def load_questions(questions_yaml: Path | str) -> dict[str, Any]:
     for idx, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError(f"{path}: question #{idx + 1} must be a mapping")
-        qid = str(item.get("question_id") or "").strip()
-        qtext = str(item.get("question") or "").strip()
+        raw_qid = item.get("question_id")
+        raw_qtext = item.get("question")
+        if raw_qid is None or isinstance(raw_qid, bool):
+            raise ValueError(f"{path}: question #{idx + 1} missing valid 'question_id'")
+        if raw_qtext is None or isinstance(raw_qtext, bool):
+            raise ValueError(f"{path}: question '{raw_qid}' missing valid 'question'")
+        qid = str(raw_qid).strip()
+        qtext = str(raw_qtext).strip()
         if not qid:
             raise ValueError(f"{path}: question #{idx + 1} missing 'question_id'")
         if not qtext:
@@ -84,11 +105,15 @@ def load_questions(questions_yaml: Path | str) -> dict[str, Any]:
 
 
 def _topological_order(questions: dict[str, dict[str, Any]]) -> tuple[list[str], list[str]]:
-    """Return `(ordered_qids, cycle_qids)` using Kahn's algorithm preserving declared YAML order on ties."""
+    """Return `(ordered_qids, cycle_qids)` using a declaration-ordered min-heap.
+
+    Only true cycle members (not downstream blocked descendants) are returned in `cycle_qids`.
+    """
     declared = list(questions.keys())
     pos = {qid: i for i, qid in enumerate(declared)}
     indeg: dict[str, int] = {qid: 0 for qid in declared}
     adj: dict[str, list[str]] = {qid: [] for qid in declared}
+    preds: dict[str, set[str]] = {qid: set() for qid in declared}
 
     for qid, q in questions.items():
         prereqs: list[str] = []
@@ -100,21 +125,58 @@ def _topological_order(questions: dict[str, dict[str, Any]]) -> tuple[list[str],
                 prereqs.append(dep)
         for p in prereqs:
             adj[p].append(qid)
+            preds[qid].add(p)
             indeg[qid] += 1
 
-    ready = sorted([qid for qid, d in indeg.items() if d == 0], key=lambda x: pos[x])
+    # Group sub-questions contiguously beneath their root parent whenever dependencies permit
+    def _root_ancestor(qid: str) -> str:
+        seen: set[str] = {qid}
+        cur = qid
+        while True:
+            parent = str(questions[cur].get("parent_id") or "").strip()
+            if not parent or parent not in questions or parent in seen:
+                return cur
+            seen.add(parent)
+            cur = parent
+
+    def _sort_key(qid: str) -> tuple[int, int]:
+        return (pos[_root_ancestor(qid)], pos[qid])
+
+    heap: list[tuple[tuple[int, int], str]] = [(_sort_key(qid), qid) for qid, d in indeg.items() if d == 0]
+    heapq.heapify(heap)
     order: list[str] = []
-    while ready:
-        cur = ready.pop(0)
+    ordered_set: set[str] = set()
+    while heap:
+        _, cur = heapq.heappop(heap)
         order.append(cur)
+        ordered_set.add(cur)
         for nxt in adj[cur]:
             indeg[nxt] -= 1
             if indeg[nxt] == 0:
-                ready.append(nxt)
-                ready.sort(key=lambda x: pos[x])
+                heapq.heappush(heap, (_sort_key(nxt), nxt))
 
-    cycle_qids = [qid for qid in declared if qid not in order]
+    # Peel out-degree-0 blocked descendants from the remaining subgraph so only real cycle nodes remain
+    rem = {qid for qid in declared if qid not in ordered_set}
+    if rem:
+        outdeg = {u: sum(1 for v in adj[u] if v in rem) for u in rem}
+        peel = [u for u, d in outdeg.items() if d == 0]
+        while peel:
+            u = peel.pop()
+            if u not in rem:
+                continue
+            rem.remove(u)
+            for p in preds[u]:
+                if p in rem:
+                    outdeg[p] -= 1
+                    if outdeg[p] == 0:
+                        peel.append(p)
+    cycle_qids = [qid for qid in declared if qid in rem]
     return order, cycle_qids
+
+
+def _is_claim_inactive(cl: dict[str, Any]) -> bool:
+    tier = str(cl.get("tier") or "").strip().lower()
+    return tier in ("retracted", "exploratory_withheld") or bool(str(cl.get("superseded_by") or "").strip())
 
 
 def validate_questions(
@@ -133,16 +195,27 @@ def validate_questions(
     critiques = ledger.get("critiques") or {}
     all_known_ids = set(facts) | set(studies) | set(claims) | set(critiques)
 
-    # Identify claims/studies with open pivotal critiques
+    # Match ledger.py: active pivotal critiques span open / dissent / evidence_limited
     open_piv_claim_ids: set[str] = set()
     open_piv_study_ids: set[str] = set()
     for cr in critiques.values():
-        if str(cr.get("severity") or "").strip().lower() == "pivotal" and str(cr.get("status") or "").strip().lower() == "open":
+        sev = str(cr.get("severity") or "").strip().lower()
+        st = str(cr.get("status") or "open").strip().lower()
+        if sev == "pivotal" and st in _ACTIVE_PIVOTAL_STATUSES:
             for t in _as_str_list(cr.get("targets")):
                 if t in claims:
                     open_piv_claim_ids.add(t)
                 if t in studies:
                     open_piv_study_ids.add(t)
+
+    # Propagate active pivotal study critiques to model-only claims (mirroring ledger.py:305-316)
+    indirect_piv_claim_ids: set[str] = set()
+    for cid, cl in claims.items():
+        if _as_str_list(cl.get("supported_by_facts")):
+            continue
+        sup_studies = _as_str_list(cl.get("supported_by_studies"))
+        if sup_studies and any(sid in open_piv_study_ids for sid in sup_studies):
+            indirect_piv_claim_ids.add(cid)
 
     errors: list[str] = []
     warnings: list[str] = []
@@ -166,67 +239,101 @@ def validate_questions(
             elif dep not in questions:
                 errors.append(f"Question {qid}: unknown depends_on '{dep}'")
 
-        status = str(q.get("answer_status") or "").strip().lower()
-        if status and status not in VALID_ANSWER_STATUSES:
+        raw_status = q.get("answer_status")
+        if raw_status is None:
+            status = ""
+        elif not isinstance(raw_status, str):
             errors.append(
-                f"Question {qid}: invalid answer_status '{status}' "
+                f"Question {qid}: invalid non-string answer_status {raw_status!r} "
                 f"(valid: {sorted(VALID_ANSWER_STATUSES)})"
             )
+            status = ""
+        else:
+            status = raw_status.strip().lower()
+            if status and status not in VALID_ANSWER_STATUSES:
+                errors.append(
+                    f"Question {qid}: invalid answer_status '{status}' "
+                    f"(valid: {sorted(VALID_ANSWER_STATUSES)})"
+                )
 
         strong = _as_str_list(q.get("evidence_strong"))
         weak = _as_str_list(q.get("evidence_weak_or_quarantined"))
         anchored_ids.update(strong)
         anchored_ids.update(weak)
 
+        valid_settled_anchors = 0
         for eid in strong:
             if eid not in all_known_ids:
                 errors.append(f"Question {qid}: unknown evidence_strong ID '{eid}'")
                 continue
-            if eid in studies:
+            if eid in facts:
+                valid_settled_anchors += 1
+            elif eid in studies:
+                if eid not in audit_by_id:
+                    warnings.append(
+                        f"Question {qid}: study '{eid}' in evidence_strong has no entry in studies_audit "
+                        f"(quarantine status unverified)"
+                    )
                 if is_study_quarantined(audit_by_id.get(eid, {})) or eid in open_piv_study_ids:
                     errors.append(
                         f"Question {qid}: quarantined/blocked study '{eid}' placed in evidence_strong "
                         f"(move to evidence_weak_or_quarantined)"
                     )
-            if eid in claims:
+                else:
+                    valid_settled_anchors += 1
+            elif eid in claims:
                 cl = claims[eid]
                 tier = str(cl.get("tier") or "").strip().lower()
-                if tier in ("retracted", "exploratory_withheld") or is_claim_quarantined(cl, audit_by_id):
+                if _is_claim_inactive(cl) or is_claim_quarantined(cl, audit_by_id):
                     errors.append(
-                        f"Question {qid}: quarantined/retracted claim '{eid}' (tier={tier}) placed in evidence_strong"
+                        f"Question {qid}: inactive/quarantined/superseded claim '{eid}' "
+                        f"(tier={tier}) placed in evidence_strong"
                     )
-                elif eid in open_piv_claim_ids and status == "settled":
+                elif status == "settled" and (eid in open_piv_claim_ids or eid in indirect_piv_claim_ids):
                     errors.append(
-                        f"Question {qid}: settled question relies on claim '{eid}' with open pivotal critique"
+                        f"Question {qid}: settled question relies on claim '{eid}' "
+                        f"blocked by an active pivotal critique"
                     )
+                else:
+                    valid_settled_anchors += 1
+            elif eid in critiques and status == "settled":
+                errors.append(
+                    f"Question {qid}: critique ID '{eid}' cannot serve as evidence_strong for a settled question"
+                )
 
         for eid in weak:
             if eid not in all_known_ids:
                 errors.append(f"Question {qid}: unknown evidence_weak_or_quarantined ID '{eid}'")
 
-        if status == "settled" and not strong:
-            errors.append(
-                f"Question {qid}: marked 'settled' but has no evidence_strong anchors"
-            )
+        if status == "settled":
+            if not strong:
+                errors.append(
+                    f"Question {qid}: marked 'settled' but has no evidence_strong anchors"
+                )
+            elif valid_settled_anchors == 0:
+                errors.append(
+                    f"Question {qid}: marked 'settled' but has no eligible evidence_strong anchors"
+                )
 
-        # Soft scaffolding completeness warnings (non-caging)
-        if not str(q.get("known_before") or "").strip():
+        # Soft scaffolding completeness warnings (non-caging; preserves YAML 1.1 `No` via _as_text)
+        if not _as_text(q.get("known_before")):
             warnings.append(f"Question {qid}: missing 'known_before' (what was already established vs. unknown)")
-        if not str(q.get("approach") or "").strip():
+        if not _as_text(q.get("approach")):
             warnings.append(f"Question {qid}: missing 'approach' (conceptual method / competing hypotheses)")
-        if not str(q.get("still_unknown") or "").strip():
+        if not _as_text(q.get("still_unknown")):
             warnings.append(f"Question {qid}: missing 'still_unknown' (explicit remaining uncertainty or 'None')")
 
     presentation_order, cycle_qids = _topological_order(questions)
     if cycle_qids:
         errors.append(f"Question dependency cycle detected involving: {', '.join(cycle_qids)}")
 
-    # Orphan detection: active non-quarantined claims & all primary facts should be anchored or placed in supplement_ids
+    # Orphan detection: active non-quarantined, non-superseded claims & all primary facts
     orphan_claims = sorted(
         cid
         for cid, cl in claims.items()
         if cid not in anchored_ids
-        and str(cl.get("tier") or "").strip().lower() not in ("retracted", "exploratory_withheld")
+        and not _is_claim_inactive(cl)
+        and not is_claim_quarantined(cl, audit_by_id)
     )
     orphan_facts = sorted(fid for fid in facts if fid not in anchored_ids)
 
@@ -298,9 +405,15 @@ def compile_argument_outline(
         "**Part II: One Self-Contained Chapter per Top-Level Question** in the topological order "
         "below, followed by optional **Cross-Study Meta-Analysis / Evidence Timeline** and "
         "**Research Roadmap** chapters -> **Part III: Technical Supplement & Forensic Appendices**. "
-        "Use purposeful inline comparison tables and figures to anchor each chapter's argument, "
-        "keep `Strong Evidence Anchors` in the Main Paper, and route `Weak / Quarantined Evidence` "
-        "and forensic micro-receipts to Limits & Technical Supplement.)*",
+        "Five reusable scientific-writing principles: (1) design the reader's sequence of "
+        "understanding — introduce jargon/conventions at the moment of need rather than upfront dumps; "
+        "(2) give each sentence one principal intellectual task (given context first, new insight at "
+        "the end); (3) give every quantitative result one primary home — tables answer 'how much', "
+        "while prose explains 'why it matters' and 'what could change the answer' instead of reading "
+        "tables aloud; (4) match rhetorical verbs to evidential strength ('measured' vs. 'projected' vs. "
+        "'compatible with'); and (5) translate internal pipeline machinery into reader-facing "
+        "explanations while routing `Weak / Quarantined Evidence` and forensic micro-receipts to "
+        "Limits & Technical Supplement.)*",
         "",
         "## Pre-Write Audit Summary",
         f"- **Questions in dependency order ({val['question_count']}):** `{' -> '.join(val['presentation_order'])}`",
@@ -317,14 +430,25 @@ def compile_argument_outline(
         lines.append("")
 
     order = val["presentation_order"] + [q for q in questions if q not in val["presentation_order"]]
+    last_top_qid: str | None = None
     for idx, qid in enumerate(order, start=1):
         q = questions[qid]
         parent = str(q.get("parent_id") or "").strip()
         deps = _as_str_list(q.get("depends_on"))
         status = str(q.get("answer_status") or "unspecified").strip()
-        heading_lvl = "###" if parent else "##"
+        if parent and parent == last_top_qid:
+            heading_lvl = "###"
+            title_suffix = ""
+        elif parent:
+            heading_lvl = "##"
+            title_suffix = f" *(sub-question of `{parent}`)*"
+            last_top_qid = qid
+        else:
+            heading_lvl = "##"
+            title_suffix = ""
+            last_top_qid = qid
 
-        lines.append(f"{heading_lvl} {idx}. {qid}: {q['question']}")
+        lines.append(f"{heading_lvl} {idx}. {qid}: {_as_text(q['question'])}{title_suffix}")
         meta_bits = [f"**Epistemic Status:** `{status}`"]
         if parent:
             meta_bits.append(f"**Parent:** `{parent}`")
@@ -333,12 +457,12 @@ def compile_argument_outline(
         lines.append(" · ".join(meta_bits))
         lines.append("")
 
-        if str(q.get("why_it_matters") or "").strip():
-            lines.append(f"- **Why It Matters (Decision Stakes):** {str(q['why_it_matters']).strip()}")
-        if str(q.get("known_before") or "").strip():
-            lines.append(f"- **1. Context & Known Frontier (Before Our Work):** {str(q['known_before']).strip()}")
-        if str(q.get("approach") or "").strip():
-            lines.append(f"- **2. Approach & Competing Hypotheses (Plain English):** {str(q['approach']).strip()}")
+        if _as_text(q.get("why_it_matters")):
+            lines.append(f"- **Why It Matters (Decision Stakes):** {_as_text(q.get('why_it_matters'))}")
+        if _as_text(q.get("known_before")):
+            lines.append(f"- **1. Context & Known Frontier (Before Our Work):** {_as_text(q.get('known_before'))}")
+        if _as_text(q.get("approach")):
+            lines.append(f"- **2. Approach & Competing Hypotheses (Plain English):** {_as_text(q.get('approach'))}")
 
         strong = _as_str_list(q.get("evidence_strong"))
         lines.append("- **3. Strong Evidence Anchors (Main Paper Results):**")
@@ -354,10 +478,10 @@ def compile_argument_outline(
             for eid in weak:
                 lines.append(f"  - {_describe_anchor(eid, ledger, audit_by_id)}")
 
-        if str(q.get("answer_summary") or "").strip():
-            lines.append(f"- **5. Core Answer & Interpretation:** {str(q['answer_summary']).strip()}")
-        if str(q.get("still_unknown") or "").strip():
-            lines.append(f"- **Still Unknown / Flip Triggers:** {str(q['still_unknown']).strip()}")
+        if _as_text(q.get("answer_summary")):
+            lines.append(f"- **5. Core Answer & Interpretation:** {_as_text(q.get('answer_summary'))}")
+        if _as_text(q.get("still_unknown")):
+            lines.append(f"- **Still Unknown / Flip Triggers:** {_as_text(q.get('still_unknown'))}")
         visuals = _as_str_list(q.get("visual_elements"))
         if visuals:
             lines.append(f"- **Planned Visual Elements (Figures & Tables):** {'; '.join(visuals)}")
