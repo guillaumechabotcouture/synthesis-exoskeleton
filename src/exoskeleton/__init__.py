@@ -55,6 +55,12 @@ from exoskeleton.plan import (
     validate_next_steps,
 )
 from exoskeleton.publish import build_release_zip, compile_docx, compile_ir_blocks, publish_release
+from exoskeleton.questions import (
+    VALID_ANSWER_STATUSES,
+    compile_argument_outline,
+    load_questions,
+    validate_questions,
+)
 from exoskeleton.rag import HybridRAG, chunk_text, make_openai_embed_fn, normalize_ligatures
 from exoskeleton.refs import fetch_retraction_watch_db, load_retraction_watch_csv, verify_markdown_references
 from exoskeleton.review import (
@@ -96,6 +102,7 @@ __all__ = [
     "PlanResult",
     "PlanStageCall",
     "StageCall",
+    "VALID_ANSWER_STATUSES",
     "apply_patch_plan_to_ledger",
     "audit_bundle_hygiene",
     "audit_quarantine_compliance",
@@ -117,6 +124,7 @@ __all__ = [
     "chunk_text",
     "classify_author_type",
     "collect_evidence_receipts",
+    "compile_argument_outline",
     "compile_docx",
     "compile_ir_blocks",
     "compute_ledger_hashes",
@@ -137,6 +145,7 @@ __all__ = [
     "is_claim_quarantined",
     "is_study_quarantined",
     "load_ledger",
+    "load_questions",
     "load_retraction_watch_csv",
     "make_openai_embed_fn",
     "merge_critiques_yaml",
@@ -157,6 +166,7 @@ __all__ = [
     "summarize_review_provenance",
     "validate_ledger",
     "validate_next_steps",
+    "validate_questions",
     "verify_bundle_manifest",
     "verify_markdown_references",
 ]

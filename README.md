@@ -1,6 +1,6 @@
 # Synthesis Exoskeleton
 
-A minimal, domain-agnostic Python toolkit (`v1.3.0`) for **living scientific evidence synthesis, read-only multi-LLM forensic verification, epistemic triage of *in silico* vs. real-world experiments, and executive readout publishing** — built to pair cleanly above [`modeling-agentic`](https://github.com/guillaumechabotcouture/modeling-agentic) or any multi-study computational/empirical workflow.
+A minimal, domain-agnostic Python toolkit (`v1.4.0`) for **living scientific evidence synthesis, read-only multi-LLM forensic verification, question-anchored argument outlining, epistemic triage of *in silico* vs. real-world experiments, and executive readout publishing** — built to pair cleanly above [`modeling-agentic`](https://github.com/guillaumechabotcouture/modeling-agentic) or any multi-study computational/empirical workflow.
 
 > **No-data repository:** This repository stores **reusable code, generic documentation, and purely synthetic tests only**. Project data, ledgers, raw studies, papers, RAG indices, and generated reports live strictly outside this repo (and are blocked by `.gitignore`).
 
@@ -48,7 +48,7 @@ flowchart LR
 | **[Architecture & Epistemic Design](docs/ARCHITECTURE.md)** | Core design philosophy, dataflow, anti-failure-funnel guardrails, and recompute vs. re-simulate boundaries. |
 | **[Iterative Loop (`Hybrid C+D`)](docs/ITERATIVE_LOOP.md)** | Deep dive on `exoskeleton iterate`, anonymized empirical benchmark rationale, checkpointing, and Gatekeeper verification. |
 | **[Ledger, Audit & Chart Schemas](docs/SCHEMAS.md)** | Copy-pasteable YAML/JSON schemas for all 5 ledger files, `chart_specs.yaml`, `studies_audit.json`, and all validation rules. |
-| **[CLI Reference & Workflows](docs/CLI_AND_WORKFLOWS.md)** | Flag-by-flag reference for all 14 CLI commands, end-to-end living-synthesis playbook, Python API, and troubleshooting. |
+| **[CLI Reference & Workflows](docs/CLI_AND_WORKFLOWS.md)** | Flag-by-flag reference for all 15 CLI commands, end-to-end living-synthesis playbook, Python API, and troubleshooting. |
 | **[Literature Notes (2025–2026)](docs/LIT_REVIEW_2025_2026.md)** | Synthesis of 2025–2026 agentic evidence-synthesis literature (with vintage-LLM caveats). |
 | **[Original Architecture Plan](docs/PLAN.md)** | Historical design plan tracing `v0.1` through `v1.0.0`. |
 
@@ -151,6 +151,7 @@ synthesis-exoskeleton/
 │   ├── plan.py                 # 3-stage epistemic triage: public-data lookups vs. in silico vs. real measurements
 │   ├── charts.py               # Reusable 300-DPI standard + custom figure runner
 │   ├── publish.py              # Master Brief, 4-Axis Evidence Packets, styled DOCX & ZIP
+│   ├── questions.py            # Question-hierarchy DAG validator, orphan detector & ARGUMENT_OUTLINE.md compiler
 │   ├── bundle.py               # Runnable, hygiene-audited AI- & colleague-inspectable bundle packager
 │   ├── diff.py                 # Human-readable diff between release snapshots
 │   └── cli.py                  # CLI entrypoint (`exoskeleton` / `exo`)

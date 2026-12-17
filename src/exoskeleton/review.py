@@ -189,6 +189,39 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, Any]] = {
             "overstated novelty claim you uncover, even outside items 1-4."
         ),
     },
+    "cold_reader": {
+        "title": "Blind Cold-Reader Scientific Editor (Zero-Context Comprehension & Scaffolding Audit)",
+        "truth_surface": "scientific_scaffolding_and_reader_comprehension",
+        "default_mode": "main_text_only",
+        "default_allow_web": False,
+        "summary": (
+            "Reads ONLY the Main Paper (blind to the ledger, audit JSONs, and prior drafts) like a "
+            "tough journal editor to flag missing context, undefined jargon/trials/hypotheses, orphan "
+            "statistics, and blurred known-vs-unknown boundaries."
+        ),
+        "priming_guidance": (
+            "Act as a senior scientific journal editor reading ONLY the Main Paper completely cold — "
+            "you have never seen the authors' internal YAML ledger, study directories, or prior drafts. "
+            "Treat the leads below as high-leverage starting points — NOT a rigid checklist — and flag every passage "
+            "where an intelligent domain generalist would lose the thread:\n"
+            "1. Scientific argument scaffolding (Context -> Approach -> Results -> Analysis -> Significance): "
+            "flag any section or paragraph that drops results or conclusions cold without first establishing "
+            "what was already known, what was genuinely unknown, why the question matters, and how it was tested.\n"
+            "2. Zero-context self-sufficiency & undefined shorthand: flag every trial acronym, opaque hypothesis "
+            "code (e.g., bare `H1`/`H2`), internal study/ticket ID (`[S19]`, `CR27`), or specialist jargon used "
+            "without a plain-English setup on first appearance.\n"
+            "3. No orphan statistics or telegraphic data-dump bullets: flag any bullet or statistic that reports "
+            "a bare number or noun phrase without clearly stating what question it answers or why it matters.\n"
+            "4. Known vs. newly found vs. still unknown clarity: flag anywhere the reader cannot immediately tell "
+            "what comes from prior external literature/trials, what our new work actually demonstrated, and what "
+            "remains genuinely uncertain or quarantined.\n"
+            "5. Main Paper vs. Technical Supplement separation: flag dense forensic micro-receipts (solver step "
+            "sizes, sweep counts, intermediate debugging numbers, burn-in diagnostics) cluttering main prose "
+            "that belong cleanly in a Technical Supplement.\n"
+            "6. Logical ordering & transitions: flag anywhere a downstream section relies on a concept, constraint, "
+            "or answer not yet established earlier in the paper."
+        ),
+    },
     "editorial_polish": {
         "title": "Post-Freeze Executive Copy-Editor & Rendered-Page Layout Polisher",
         "truth_surface": "prose_and_visual_layout",
@@ -196,26 +229,30 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, Any]] = {
         "default_allow_web": False,
         "summary": (
             "Phase-2 post-freeze copy-edit pass (after factual patches converge) that untangles patch-bloated "
-            "prose and crammed table cells, enforces numeric/quarantine invariance, and checks rendered DOCX/PDF pages."
+            "prose, relocates forensic micro-receipts to the Technical Supplement, bans orphan statistic bullets, "
+            "enforces whole-document numeric/quarantine invariance, and checks rendered DOCX/PDF pages."
         ),
         "priming_guidance": (
             "Act as an elite executive science editor performing a Phase-2 post-freeze polish pass AFTER all "
             "factual, code, and quarantine patches have landed. Treat the leads below as starting points — "
-            "NOT a rigid checklist — with one singular mission: make the document effortless, authoritative, "
-            "and crystal clear for a busy decision-maker without changing a single verified fact:\n"
-            "1. Untangle 'Frankenstein patch prose': rewrite paragraphs and narrow table cells bloated by "
-            "stacked parentheticals, nested brackets, or multi-round inline caveats into crisp, scannable prose "
-            "(keep executive table cells concise and move secondary nuances/ranges into bullets, notes, or chapters).\n"
-            "2. Eliminate unexplained jargon & residual acronyms: spell out or replace specialist terms on first "
-            "use and ensure every sentence explains *why it matters* before diving into technical detail.\n"
-            "3. Enforce strict numeric & quarantine invariance: NEVER alter, round away, or drop a verified "
-            "number, unit, confidence tier, or citation target — and NEVER pull quarantined appendix figures "
-            "back into headline chapters.\n"
+            "NOT a rigid checklist — with one singular mission: make the document read like a flagship "
+            "scientific publication for a busy decision-maker without losing a single verified fact:\n"
+            "1. Untangle 'Frankenstein patch prose' & respect Main Paper vs. Supplement layering: rewrite "
+            "paragraphs and narrow table cells bloated by stacked parentheticals or multi-round inline caveats "
+            "into crisp, natural prose. Relocate dense forensic micro-receipts (e.g., solver steps, sweep counts, "
+            "burn-in drifts, ticket IDs) from Main Text into the Technical Supplement rather than cramming them "
+            "into telegraphic sentences.\n"
+            "2. Ban orphan statistic bullets & unexplained jargon: every bullet or number in the Main Paper must "
+            "state the question it answers and why it matters for decisions; spell out trials, acronyms, and "
+            "competing hypotheses in plain English (never bare `H1`/`H2`).\n"
+            "3. Enforce whole-document numeric & quarantine invariance: preserve every verified number, unit, "
+            "confidence tier, and citation across the combined document (Main Paper + Technical Supplement) — "
+            "and NEVER pull quarantined appendix figures back into headline chapters.\n"
             "4. Visually inspect rendered pages (not just raw Markdown): after rebuilding `.docx`/PDF, inspect "
             "rendered executive pages, key tables, and embedded figures for cramped cells, awkward page breaks, "
             "widowed headings, or label collisions.\n"
-            "5. Open-ended editorial elevation: tighten pacing, transitions, and executive signposting anywhere "
-            "a senior reader's eye would snag."
+            "5. Open-ended editorial elevation: strengthen scientific scaffolding (Context -> Approach -> Results "
+            "-> Analysis -> Significance), pacing, and transitions anywhere a senior reader's eye would snag."
         ),
     },
 }

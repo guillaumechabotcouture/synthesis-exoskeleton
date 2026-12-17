@@ -1320,6 +1320,7 @@ def test_primed_review_lenses_and_plan_physics_human_signals(tmp_path: Path) -> 
         "executive_quarantine",
         "cross_study_logic",
         "claim_skeptic",
+        "cold_reader",
         "editorial_polish",
     }
     expected_orthogonal = {"physics_say_do", "executive_quarantine", "cross_study_logic", "claim_skeptic"}
@@ -2210,5 +2211,115 @@ def test_nato_blinding_concerns_matrix_and_eval_harness_scoring() -> None:
     bad_sum = run_lens_eval_suite(cases=[c for c in cases if c.is_clean_control], runner=_broken_runner, max_workers=1)
     assert bad_sum["clean_ok_controls"] == 0
     assert bad_sum["clean_pivotal_fpr"] is None and bad_sum["clean_any_fpr"] is None
+
+
+def test_question_hierarchy_outline_orphans_cycles_quarantine_and_cold_reader(tmp_path: Path) -> None:
+    """questions.py enforces topological order, blocks quarantined/settled inflation, catches orphans, and compiles outline."""
+    from exoskeleton.questions import compile_argument_outline, load_questions, validate_questions
+
+    ledger_dir = tmp_path / "q_ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+    ledger = load_ledger(ledger_dir)
+    studies_audit = {
+        "sim-01": {"study_admission": "admit_scoped", "verify_ok": True},
+        "sim-blocked": {"study_admission": "pivotal_blocked", "verify_ok": True},
+    }
+    # Add a quarantined study to studies.yaml so we can test quarantine enforcement
+    st_doc = yaml.safe_load((ledger_dir / "studies.yaml").read_text(encoding="utf-8"))
+    st_doc["studies"].append({"study_id": "sim-blocked", "path": "/tmp/sim-blocked", "status": "active"})
+    (ledger_dir / "studies.yaml").write_text(yaml.safe_dump(st_doc), encoding="utf-8")
+    ledger = load_ledger(ledger_dir)
+
+    # 1. Clean DAG declared out of order (Q2 listed before Q1, Q2 depends_on Q1) -> sorted Q1 -> Q2!
+    q_path = ledger_dir / "questions.yaml"
+    q_path.write_text(
+        yaml.safe_dump(
+            {
+                "title": "Synthetic Energy Synthesis Blueprint",
+                "questions": [
+                    {
+                        "question_id": "Q2",
+                        "depends_on": ["Q1"],
+                        "question": "Which storage dispatch strategy fits inside Q1's annual budget cap?",
+                        "why_it_matters": "Determines grid procurement order.",
+                        "known_before": "Pilot metered feeders showed 30% peak shaving.",
+                        "approach": "Compare centralized vs. distributed dispatch under shared annual cash cap.",
+                        "evidence_strong": ["C2"],
+                        "evidence_weak_or_quarantined": ["sim-blocked"],
+                        "answer_status": "directional",
+                        "answer_summary": "Distributed dispatch leads under tight caps.",
+                        "still_unknown": "Field inverter failure rates.",
+                    },
+                    {
+                        "question_id": "Q1",
+                        "question": "Can retiring legacy peaking plants self-finance grid storage?",
+                        "why_it_matters": "Sets the real incremental budget ceiling.",
+                        "known_before": "Legacy O&M costs were widely assumed cashable.",
+                        "approach": "Separate spendable fuel cash from fixed labor overhead.",
+                        "evidence_strong": ["C1", "F1"],
+                        "answer_status": "settled",
+                        "answer_summary": "No — dedicated incremental capital is required.",
+                        "still_unknown": "None on baseline accounting.",
+                        "unlocks": ["Q2"],
+                    },
+                ],
+                "supplement_ids": ["F2"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    qdoc = load_questions(q_path)
+    val = validate_questions(qdoc, ledger, studies_audit=studies_audit)
+    assert val["ok"] is True
+    assert val["presentation_order"] == ["Q1", "Q2"]
+    assert val["orphan_claims"] == [] and val["orphan_facts"] == []
+    outline = compile_argument_outline(qdoc, ledger, studies_audit=studies_audit, validation=val)
+    assert "## 1. Q1:" in outline and "## 2. Q2:" in outline
+    assert outline.index("## 1. Q1:") < outline.index("## 2. Q2:")
+    assert "sim-blocked" in outline and "QUARANTINED" in outline
+
+    out_md = tmp_path / "ARGUMENT_OUTLINE.md"
+    assert cli_main(["outline", str(ledger_dir), str(q_path), "-o", str(out_md), "--strict-orphans"]) == 0
+    assert out_md.is_file()
+
+    # 2. Cycle + quarantined study placed in evidence_strong + orphan fact MUST fail validation
+    q_bad = ledger_dir / "questions_bad.yaml"
+    q_bad.write_text(
+        yaml.safe_dump(
+            {
+                "questions": [
+                    {
+                        "question_id": "QA",
+                        "depends_on": ["QB"],
+                        "question": "Question A",
+                        "evidence_strong": ["sim-blocked"],
+                        "answer_status": "settled",
+                    },
+                    {
+                        "question_id": "QB",
+                        "depends_on": ["QA"],
+                        "question": "Question B",
+                        "evidence_strong": [],
+                        "answer_status": "settled",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    val_bad = validate_questions(load_questions(q_bad), ledger, studies_audit=studies_audit)
+    assert val_bad["ok"] is False
+    assert any("cycle" in e.lower() for e in val_bad["errors"])
+    assert any("sim-blocked" in e for e in val_bad["errors"])
+    assert any("no evidence_strong" in e for e in val_bad["errors"])
+    assert "F1" in val_bad["orphan_facts"] and "C1" in val_bad["orphan_claims"]
+
+    # 3. cold_reader lens builds clean zero-context prompt
+    assert "cold_reader" in PRIMED_REVIEW_LENSES
+    cr_prompt = build_primed_review_prompt("cold_reader", draft_text="# Main Paper\n\nBody text.\n")
+    assert "Blind Cold-Reader Scientific Editor" in cr_prompt
+    assert "Technical Supplement" in cr_prompt
+
 
 

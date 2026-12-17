@@ -15,6 +15,7 @@ from exoskeleton.iterate import IterateConfig, run_hybrid_iteration
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
 from exoskeleton.plan import PlanConfig, run_epistemic_plan
 from exoskeleton.publish import compile_docx, publish_release
+from exoskeleton.questions import compile_argument_outline, load_questions, validate_questions
 from exoskeleton.rag import HybridRAG, make_openai_embed_fn
 from exoskeleton.refs import verify_markdown_references
 from exoskeleton.review import (
@@ -194,6 +195,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_vb.add_argument("bundle_dir", help="Path to built bundle directory containing MANIFEST.json.")
     p_vb.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output instead of text summary.")
+
+    p_out = sub.add_parser(
+        "outline",
+        help="Audit a Question Hierarchy (questions.yaml) for dependency order, strength inflation & orphans, and compile ARGUMENT_OUTLINE.md.",
+    )
+    p_out.add_argument("ledger_dir", help="Path to local YAML ledger directory.")
+    p_out.add_argument("questions_yaml", help="Path to local questions.yaml file.")
+    p_out.add_argument("--studies-audit", help="Optional studies_audit.json path for quarantine checks.")
+    p_out.add_argument("-o", "--output", help="Optional Markdown path to write ARGUMENT_OUTLINE.md.")
+    p_out.add_argument("--strict-orphans", action="store_true", help="Exit 1 if any active claim or primary fact is unanchored.")
+    p_out.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON audit result instead of Markdown/text.")
 
     p_it = sub.add_parser(
         "iterate",
@@ -517,6 +529,33 @@ def main(argv: list[str] | None = None) -> int:
             for err in res["errors"]:
                 print(f"  ERROR: {err}")
         return 0 if res["ok"] else 1
+
+    if args.command == "outline":
+        ledger = load_ledger(args.ledger_dir)
+        qdoc = load_questions(args.questions_yaml)
+        aud = json.loads(Path(args.studies_audit).read_text(encoding="utf-8")) if args.studies_audit else None
+        val = validate_questions(qdoc, ledger, studies_audit=aud)
+        outline_md = compile_argument_outline(qdoc, ledger, studies_audit=aud, validation=val)
+        if args.output:
+            _write_text_creating_parents(args.output, outline_md)
+        if args.as_json:
+            print(json.dumps(val, indent=2))
+        else:
+            status = "PASS" if val["ok"] else "FAIL"
+            print(
+                f"[exoskeleton outline] {status} — questions={val['question_count']} "
+                f"order={' -> '.join(val['presentation_order'])} "
+                f"orphan_claims={len(val['orphan_claims'])} orphan_facts={len(val['orphan_facts'])} "
+                f"errors={len(val['errors'])} warnings={len(val['warnings'])}"
+            )
+            for err in val["errors"]:
+                print(f"  ERROR: {err}")
+            for warn in val["warnings"]:
+                print(f"  WARN : {warn}")
+            if args.output:
+                print(f"  Wrote blueprint -> {args.output}")
+        has_orphans = bool(val["orphan_claims"] or val["orphan_facts"])
+        return 0 if (val["ok"] and not (args.strict_orphans and has_orphans)) else 1
 
     if args.command == "iterate":
         cfg = IterateConfig(

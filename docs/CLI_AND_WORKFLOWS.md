@@ -1,6 +1,6 @@
 # CLI Reference, Workflows & Troubleshooting
 
-Complete command reference, end-to-end living-synthesis playbook, Python API quick reference, and operational best practices for `synthesis-exoskeleton v1.3.0`.
+Complete command reference, end-to-end living-synthesis playbook, Python API quick reference, and operational best practices for `synthesis-exoskeleton v1.4.0`.
 
 ---
 
@@ -194,6 +194,13 @@ Deterministically lints numbered references under `References`/`Sources`/`Biblio
 
 ```bash
 exo verify-refs <brief.md> [--offline] [--cache <refs_cache.json>] [--check-retractions] [--rw-cache <retraction_watch.csv>] [--json]
+```
+
+### `exoskeleton outline` (`exo outline`)
+Audits a Question Hierarchy (`questions.yaml`) against the verified YAML ledger — checking topological `depends_on` presentation order (no forward-reference cycles), blocking quarantined/retracted evidence from `evidence_strong`, flagging orphaned active claims or primary facts — and compiles a pre-audited `ARGUMENT_OUTLINE.md` writer blueprint separating Main Paper anchors from Technical Supplement items.
+
+```bash
+exo outline <ledger_dir> <questions.yaml> [--studies-audit <studies_audit.json>] [-o ARGUMENT_OUTLINE.md] [--strict-orphans] [--json]
 ```
 
 ### `exoskeleton verify-bundle` (`exo verify-bundle`)
