@@ -1924,6 +1924,46 @@ def test_check_numeric_invariance_prose_rewrite_vs_drops_and_additions() -> None
     assert "[S2]" in bad_res["added_citations"]
 
 
+def test_verify_refs_edge_cases_no_cache_poisoning_subgroups_intervals_and_backtick_pmids(tmp_path: Path) -> None:
+    """Covers review fixes: no negative cache poisoning, subgrouped headings, scientific intervals, backtick PMIDs, italic DOIs."""
+    md = (
+        "# Synthetic Report\n\n"
+        "Effect size was 0.61 (95% CrI [12–48]; 95% CI [10, 20]; gain [10–20]%) and `arr[99]` is code (`[1]`, `[2]`).\n\n"
+        "## References\n\n"
+        "### Group A ([1]–[1])\n"
+        "1. **Alpha A, Beta B.** Synthetic cohort trial. *J Syn* 2024. *10.1000/alpha.1* · PMID `12345678`.\n\n"
+        "### Group B ([2]–[2])\n"
+        "2. **Gamma G.** Synthetic economic model. *J Econ* 2025. DOI: 10.1000/gamma.2.\n"
+    )
+    cache_p = tmp_path / "refs_cache.json"
+
+    # First call fails transiently (returns None) -> MUST NOT poison cache!
+    res_fail = verify_markdown_references(md, online=True, cache_path=cache_p, fetch_json=lambda _u: None)
+    assert res_fail["checked_dois"] == 2
+    assert res_fail["checked_pmids"] == 1  # backticked PMID `12345678` extracted!
+    # Zero false dangling_citation or heading_range_mismatch!
+    assert not any(e["code"] in ("dangling_citation", "heading_range_mismatch") for e in res_fail["errors"])
+    if cache_p.exists():
+        assert json.loads(cache_p.read_text(encoding="utf-8")) == {}
+
+    # Second call succeeds using same cache_p -> must hit fetcher and pass 100%!
+    def _ok_fetch(url: str) -> dict[str, Any] | None:
+        if "alpha.1" in url:
+            return {"message": {"author": [{"family": "Alpha"}], "title": ["Synthetic cohort trial"]}}
+        if "gamma.2" in url:
+            return {"message": {"author": [{"family": "Gamma"}], "title": ["Synthetic economic model"]}}
+        if "12345678" in url:
+            return {"result": {"12345678": {"sortfirstauthor": "Alpha A", "title": "Synthetic cohort trial"}}}
+        return None
+
+    res_ok = verify_markdown_references(md, online=True, cache_path=cache_p, fetch_json=_ok_fetch)
+    assert res_ok["ok"] is True
+    assert res_ok["errors"] == []
+    assert res_ok["checked_dois"] == 2 and res_ok["checked_pmids"] == 1
+    assert len(json.loads(cache_p.read_text(encoding="utf-8"))) == 3
+
+
+
 
 
 

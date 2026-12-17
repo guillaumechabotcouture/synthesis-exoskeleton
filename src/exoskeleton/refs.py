@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -29,10 +30,12 @@ _HEADING_PLAIN_RANGE_RE = re.compile(r"\(\s*(1)\s*[–—-]\s*(\d{1,3})\s*\)")
 
 _DOI_RE = re.compile(r"(?:https?://(?:dx\.)?doi\.org/|doi\s*:\s*|(?<![A-Za-z0-9]))(10\.\d{4,9}/[^\s<>\"{}|\\^\[\]`]+)", re.IGNORECASE)
 _PMID_RE = re.compile(
-    r"(?:\bPMID\s*[:#]?\s*|pubmed\.ncbi\.nlm\.nih\.gov/)(\d{6,9})\b",
+    r"(?:\bPMID\s*[:#]?\s*[`'\"\[]?|pubmed\.ncbi\.nlm\.nih\.gov/)(\d{6,9})\b",
     re.IGNORECASE,
 )
 _INLINE_NUM_CITE_RE = re.compile(r"\[(\d+(?:\s*(?:,|–|—|-)\s*\d+)*)\]")
+_INTERVAL_PREFIX_RE = re.compile(r"(?:\b(?:ci|cri|ui|iqr|range|interval|pi|hpdi|hdi)\b|95%|90%|50%)\s*[:=]?\s*$", re.IGNORECASE)
+_UNIT_SUFFIX_RE = re.compile(r"^\s*(?:%|x\b|×|/|m\b|k\b|b\b|yr\b|yrs\b|year|years|day|days|month|months)", re.IGNORECASE)
 _LINK_DEF_RE = re.compile(r"^\s*\[\d+\]\s*:")
 
 _STOPWORDS = frozenset(
@@ -103,13 +106,13 @@ def _significant_title_words(title: str) -> list[str]:
 
 def _clean_doi(raw: str) -> str:
     doi = raw.strip()
-    while doi and doi[-1] in ".,;:":
+    while doi and doi[-1] in ".,;:*_`":
         doi = doi[:-1]
     while doi.endswith(")") and doi.count(")") > doi.count("("):
         doi = doi[:-1]
     while doi.endswith("]") and doi.count("]") > doi.count("["):
         doi = doi[:-1]
-    while doi and doi[-1] in ".,;:":
+    while doi and doi[-1] in ".,;:*_`":
         doi = doi[:-1]
     return doi
 
@@ -189,7 +192,19 @@ def _expand_numeric_citations(body_text: str) -> set[int]:
             continue
         if in_code_fence or _LINK_DEF_RE.match(raw_ln):
             continue
-        for m in _INLINE_NUM_CITE_RE.finditer(raw_ln):
+        # Strip inline code spans that look like actual code (keep pure citation code spans like `[1]` or `[1]–[3]`)
+        def _clean_inline_code(cm: re.Match[str]) -> str:
+            inner = cm.group(1).strip()
+            if re.fullmatch(r"(?:\[\d+(?:\s*(?:,|–|—|-)\s*\d+)*\]|\s|,|–|—|-)+", inner):
+                return inner
+            return " " * len(cm.group(0))
+
+        scan_ln = re.sub(r"`([^`]+)`", _clean_inline_code, raw_ln)
+        for m in _INLINE_NUM_CITE_RE.finditer(scan_ln):
+            prefix = scan_ln[max(0, m.start() - 24) : m.start()]
+            suffix = scan_ln[m.end() : m.end() + 16]
+            if _INTERVAL_PREFIX_RE.search(prefix) or _UNIT_SUFFIX_RE.match(suffix):
+                continue
             expr = m.group(1)
             for chunk in expr.split(","):
                 chunk = chunk.strip()
@@ -209,17 +224,18 @@ def _expand_numeric_citations(body_text: str) -> set[int]:
 
 def _parse_references_section(
     md_text: str,
-) -> tuple[list[dict[str, Any]], list[tuple[int, int, str]], str]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
     """Parse numbered references under References/Sources/Bibliography headings and return body text."""
     lines = md_text.splitlines()
     refs: list[dict[str, Any]] = []
-    heading_ranges: list[tuple[int, int, str]] = []
+    heading_ranges: list[dict[str, Any]] = []
     body_lines: list[str] = []
 
     in_ref_section = False
     ref_section_level = 0
     in_code_fence = False
     current_ref: dict[str, Any] | None = None
+    active_sub_heading_idx: int | None = None
 
     def _flush_ref() -> None:
         nonlocal current_ref
@@ -232,6 +248,8 @@ def _parse_references_section(
             current_ref["lead_author_segment"] = lead
             current_ref["lead_surnames"] = _extract_lead_surnames(lead)
             refs.append(current_ref)
+            if active_sub_heading_idx is not None:
+                heading_ranges[active_sub_heading_idx]["indices"].add(current_ref["index"])
             current_ref = None
 
     for line_no, raw_ln in enumerate(lines, start=1):
@@ -250,29 +268,52 @@ def _parse_references_section(
                 m_ref_h = _REF_HEADING_RE.match(s)
                 if m_ref_h:
                     _flush_ref()
+                    active_sub_heading_idx = None
                     if not in_ref_section or lvl <= ref_section_level:
                         in_ref_section = True
                         ref_section_level = lvl
-                    m_br = _HEADING_BRACKET_RANGE_RE.search(title)
-                    if m_br:
-                        heading_ranges.append((int(m_br.group(1)), int(m_br.group(2)), title))
+                        is_sub = False
                     else:
-                        m_pl = _HEADING_PLAIN_RANGE_RE.search(title)
-                        if m_pl:
-                            heading_ranges.append((int(m_pl.group(1)), int(m_pl.group(2)), title))
+                        is_sub = True
+                    m_br = _HEADING_BRACKET_RANGE_RE.search(title)
+                    m_pl = _HEADING_PLAIN_RANGE_RE.search(title) if not m_br else None
+                    m_rng = m_br or m_pl
+                    if m_rng:
+                        heading_ranges.append(
+                            {
+                                "lo": int(m_rng.group(1)),
+                                "hi": int(m_rng.group(2)),
+                                "title": title,
+                                "is_sub": is_sub,
+                                "indices": set(),
+                            }
+                        )
+                        if is_sub:
+                            active_sub_heading_idx = len(heading_ranges) - 1
                     continue
                 elif in_ref_section and lvl <= ref_section_level:
                     _flush_ref()
+                    active_sub_heading_idx = None
                     in_ref_section = False
                     ref_section_level = 0
                     body_lines.append(raw_ln)
                     continue
                 elif in_ref_section:
-                    # Subheading inside References section (check for bracket range too)
+                    # Subheading inside References section — track its own entries separately!
                     _flush_ref()
+                    active_sub_heading_idx = None
                     m_br = _HEADING_BRACKET_RANGE_RE.search(title)
                     if m_br:
-                        heading_ranges.append((int(m_br.group(1)), int(m_br.group(2)), title))
+                        heading_ranges.append(
+                            {
+                                "lo": int(m_br.group(1)),
+                                "hi": int(m_br.group(2)),
+                                "title": title,
+                                "is_sub": True,
+                                "indices": set(),
+                            }
+                        )
+                        active_sub_heading_idx = len(heading_ranges) - 1
                     continue
 
         if in_ref_section:
@@ -295,23 +336,65 @@ def _parse_references_section(
     return refs, heading_ranges, "\n".join(body_lines)
 
 
-def _default_fetch_json(url: str, timeout_s: float = 10.0) -> dict[str, Any] | None:
+def _http_fetch_json(
+    url: str,
+    *,
+    timeout_s: float = 10.0,
+    accept: str = "application/json",
+) -> tuple[str, dict[str, Any] | None]:
+    """Fetch JSON over HTTPS returning `(status, payload)` where status is `'ok' | 'not_found' | 'transient'`."""
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "synthesis-exoskeleton/1.1 (deterministic-reference-linter)",
-            "Accept": "application/json",
+            "User-Agent": "synthesis-exoskeleton/1.1 (deterministic-reference-linter; mailto:noreply@example.org)",
+            "Accept": accept,
         },
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            if getattr(resp, "status", 200) != 200:
-                return None
+            code = getattr(resp, "status", 200)
+            if code == 404:
+                return "not_found", None
+            if code != 200:
+                return "transient", None
             raw = resp.read().decode("utf-8", errors="replace")
             parsed = json.loads(raw)
-            return parsed if isinstance(parsed, dict) else None
-    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, ValueError):
-        return None
+            return ("ok", parsed) if isinstance(parsed, dict) else ("transient", None)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return "not_found", None
+        return "transient", None
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return "transient", None
+
+
+def _default_fetch_doi(doi: str, timeout_s: float = 10.0) -> tuple[str, dict[str, Any] | None]:
+    """Resolve DOI metadata via Crossref with automatic doi.org CSL-JSON fallback on HTTP 429/transient errors."""
+    quoted = urllib.parse.quote(doi, safe="")
+    status, payload = _http_fetch_json(f"https://api.crossref.org/works/{quoted}", timeout_s=timeout_s)
+    if status == "ok" and isinstance(payload, dict) and isinstance(payload.get("message"), dict):
+        return "ok", payload
+    if status == "not_found":
+        return "not_found", None
+    # Crossref returned HTTP 429 or transient error — fall back cleanly to doi.org CSL-JSON
+    fb_status, csl = _http_fetch_json(
+        f"https://doi.org/{quoted}",
+        timeout_s=timeout_s,
+        accept="application/vnd.citationstyles.csl+json",
+    )
+    if fb_status == "ok" and isinstance(csl, dict):
+        title = csl.get("title")
+        msg = {
+            "author": csl.get("author") or csl.get("editor") or [],
+            "title": [title] if isinstance(title, str) else (title if isinstance(title, list) else []),
+        }
+        return "ok", {"message": msg}
+    return fb_status, None
+
+
+def _default_fetch_json(url: str, timeout_s: float = 10.0) -> dict[str, Any] | None:
+    _st, data = _http_fetch_json(url, timeout_s=timeout_s)
+    return data
 
 
 def _load_cache(cache_path: Path | None) -> dict[str, Any]:
@@ -405,20 +488,22 @@ def verify_markdown_references(
                 }
             )
 
-    for lo, hi, title in heading_ranges:
-        actual_min = min(listed_set) if listed_set else None
-        actual_max = max(listed_set) if listed_set else None
-        if actual_min != lo or actual_max != hi or len(listed_set) != (hi - lo + 1):
+    for hr in heading_ranges:
+        lo, hi, title = hr["lo"], hr["hi"], hr["title"]
+        target_set = hr["indices"] if hr["is_sub"] else listed_set
+        actual_min = min(target_set) if target_set else None
+        actual_max = max(target_set) if target_set else None
+        if actual_min != lo or actual_max != hi or len(target_set) != (hi - lo + 1):
             errors.append(
                 {
                     "code": "heading_range_mismatch",
                     "heading": title,
                     "declared_range": [lo, hi],
-                    "actual_count": len(listed_set),
+                    "actual_count": len(target_set),
                     "actual_range": [actual_min, actual_max],
                     "message": (
                         f"References heading '{title}' declares [{lo}]-[{hi}], "
-                        f"but found {len(listed_set)} unique reference(s) (range {actual_min}..{actual_max})."
+                        f"but found {len(target_set)} unique reference(s) (range {actual_min}..{actual_max})."
                     ),
                 }
             )
@@ -452,19 +537,54 @@ def verify_markdown_references(
         cache_p = Path(cache_path) if cache_path is not None else None
         cache = _load_cache(cache_p)
         cache_dirty = False
-        fetcher: Callable[[str], dict[str, Any] | None] = (
-            fetch_json if fetch_json is not None else (lambda u: _default_fetch_json(u, timeout_s=timeout_s))
-        )
+        last_pubmed_ts = 0.0
 
-        def _cached_fetch(key: str, url: str) -> dict[str, Any] | None:
+        def _cached_fetch_doi(doi_str: str) -> tuple[str, dict[str, Any] | None]:
             nonlocal cache_dirty
-            if key in cache:
+            key = f"doi:{doi_str.lower()}"
+            if key in cache and isinstance(cache[key], dict):
                 entry = cache[key]
-                return entry.get("data") if isinstance(entry, dict) else None
-            data = fetcher(url)
-            cache[key] = {"found": data is not None, "data": data}
-            cache_dirty = True
-            return data
+                if entry.get("found") is True and isinstance(entry.get("data"), dict):
+                    return "ok", entry["data"]
+                if entry.get("status") == "not_found":
+                    return "not_found", None
+            if fetch_json is not None:
+                doi_url = f"https://api.crossref.org/works/{urllib.parse.quote(doi_str, safe='')}"
+                data = fetch_json(doi_url)
+                status = "ok" if data is not None else "not_found"
+            else:
+                status, data = _default_fetch_doi(doi_str, timeout_s=timeout_s)
+            # Only cache verified 200 hits (never poison disk cache with transient network/429 errors!)
+            if status == "ok" and data is not None:
+                cache[key] = {"found": True, "status": "ok", "data": data}
+                cache_dirty = True
+            return status, data
+
+        def _cached_fetch_pmid(pmid_str: str) -> tuple[str, dict[str, Any] | None]:
+            nonlocal cache_dirty, last_pubmed_ts
+            key = f"pmid:{pmid_str}"
+            if key in cache and isinstance(cache[key], dict):
+                entry = cache[key]
+                if entry.get("found") is True and isinstance(entry.get("data"), dict):
+                    return "ok", entry["data"]
+            pmid_url = (
+                f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
+                f"?db=pubmed&id={urllib.parse.quote(pmid_str, safe='')}&retmode=json"
+            )
+            if fetch_json is not None:
+                data = fetch_json(pmid_url)
+                status = "ok" if data is not None else "not_found"
+            else:
+                # Respect NCBI 3 req/sec guideline on uncached live fetches
+                wait = 0.36 - (time.monotonic() - last_pubmed_ts)
+                if last_pubmed_ts > 0 and wait > 0:
+                    time.sleep(wait)
+                status, data = _http_fetch_json(pmid_url, timeout_s=timeout_s)
+                last_pubmed_ts = time.monotonic()
+            if status == "ok" and data is not None:
+                cache[key] = {"found": True, "status": "ok", "data": data}
+                cache_dirty = True
+            return status, data
 
         for r in refs:
             idx = r["index"]
@@ -476,17 +596,26 @@ def verify_markdown_references(
             doi = r.get("doi")
             if doi:
                 checked_dois += 1
-                doi_url = f"https://api.crossref.org/works/{urllib.parse.quote(doi, safe='')}"
-                payload = _cached_fetch(f"doi:{doi.lower()}", doi_url)
+                doi_status, payload = _cached_fetch_doi(doi)
                 msg = payload.get("message") if isinstance(payload, dict) else None
-                if not isinstance(msg, dict):
+                if doi_status == "transient":
+                    warnings.append(
+                        {
+                            "code": "doi_unreachable",
+                            "ref_index": idx,
+                            "line_no": line_no,
+                            "doi": doi,
+                            "message": f"Reference [{idx}]: DOI '{doi}' could not be reached (rate-limit/network error); skipped without caching.",
+                        }
+                    )
+                elif not isinstance(msg, dict):
                     errors.append(
                         {
                             "code": "doi_not_found",
                             "ref_index": idx,
                             "line_no": line_no,
                             "doi": doi,
-                            "message": f"Reference [{idx}]: DOI '{doi}' returned 404/unreachable from Crossref.",
+                            "message": f"Reference [{idx}]: DOI '{doi}' returned 404 (not found).",
                         }
                     )
                 else:
@@ -537,14 +666,20 @@ def verify_markdown_references(
             pmid = r.get("pmid")
             if pmid:
                 checked_pmids += 1
-                pmid_url = (
-                    f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi"
-                    f"?db=pubmed&id={urllib.parse.quote(pmid, safe='')}&retmode=json"
-                )
-                payload = _cached_fetch(f"pmid:{pmid}", pmid_url)
+                pmid_status, payload = _cached_fetch_pmid(pmid)
                 result = payload.get("result") if isinstance(payload, dict) else None
                 rec = result.get(str(pmid)) if isinstance(result, dict) else None
-                if (
+                if pmid_status == "transient":
+                    warnings.append(
+                        {
+                            "code": "pmid_unreachable",
+                            "ref_index": idx,
+                            "line_no": line_no,
+                            "pmid": pmid,
+                            "message": f"Reference [{idx}]: PMID '{pmid}' could not be reached (rate-limit/network error); skipped without caching.",
+                        }
+                    )
+                elif (
                     not isinstance(rec, dict)
                     or rec.get("error")
                     or (not rec.get("title") and not rec.get("authors") and not rec.get("sortfirstauthor"))
