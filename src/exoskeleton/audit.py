@@ -705,6 +705,12 @@ def _extract_rhat_ess(cal: dict[str, Any]) -> tuple[float | None, float | None]:
         "threshold",
         "limit",
         "required",
+        "rule",
+        "eligibility",
+        "prespecified",
+        "gate",
+        "criteria",
+        "criterion",
         "passed",
         "history",
         "note",
@@ -712,6 +718,8 @@ def _extract_rhat_ess(cal: dict[str, Any]) -> tuple[float | None, float | None]:
         "restart",
         "first_run",
         "attempt",
+        "folds",
+        "fold_",
         "fold1",
         "fold2",
         "fold3",
@@ -727,7 +735,11 @@ def _extract_rhat_ess(cal: dict[str, Any]) -> tuple[float | None, float | None]:
     )
 
     def _should_skip_key(kl: str) -> bool:
-        if kl in ("met", "ok") or kl.endswith(("_met", "_ok")) or kl.startswith(("met_", "ok_")):
+        if (
+            kl in ("met", "ok", "ro1", "ro2", "ro3", "ro4")
+            or kl.endswith(("_met", "_ok"))
+            or kl.startswith(("met_", "ok_"))
+        ):
             return True
         return any(tok in kl for tok in _SKIP_SUBSTRS)
 
@@ -754,7 +766,8 @@ def _extract_rhat_ess(cal: dict[str, Any]) -> tuple[float | None, float | None]:
             return
         for k, v in obj.items():
             kl = str(k).strip().lower()
-            if _should_skip_key(kl):
+            is_fallback = kl in _FALLBACK_RHAT or kl in _FALLBACK_ESS
+            if not is_fallback and _should_skip_key(kl):
                 continue
             if collect_rhat:
                 if kl in _PRIMARY_RHAT:

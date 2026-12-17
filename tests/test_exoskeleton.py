@@ -1646,6 +1646,32 @@ def test_bundle_hygiene_allows_holdout_py_and_prose_slash_lists(tmp_path: Path) 
     assert any("holdout.csv" in e for e in errs)
 
 
+def test_rhat_ess_skips_prespecified_rules_and_rolling_folds(tmp_path: Path) -> None:
+    """_extract_rhat_ess must ignore prespecified gate rules and rolling-origin fold dicts."""
+    st = tmp_path / "sim-conv"
+    (st / "output").mkdir(parents=True)
+    (st / "output" / "scenarios.csv").write_text("scenario,metric,point,ci_low,ci_high\na,m,1,0,2\n", encoding="utf-8")
+    (st / "output" / "calibration.json").write_text(
+        json.dumps(
+            {
+                "structural_eligibility": {
+                    "rule_prespecified_before_policy_runs": {"min_ess": 1000.0, "max_rhat": 1.05}
+                },
+                "H1": {
+                    "train": {"ess": 1487.0, "rhat_max": 1.005},
+                    "folds": {"ro1": {"ess": 333.0, "rhat_max": 1.019}, "fold_2": {"ess": 85.0, "rhat_max": 1.055}},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = audit_study_dir(st, study_id="sim-conv")
+    ph = res["parameter_health"]
+    assert ph["ess_min"] == pytest.approx(1487.0)
+    assert ph["rhat_max"] == pytest.approx(1.005)
+
+
+
 
 
 
