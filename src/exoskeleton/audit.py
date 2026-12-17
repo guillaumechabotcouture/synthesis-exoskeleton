@@ -874,6 +874,10 @@ def extract_parameter_health(
     if err:
         errors.append(err)
 
+    post_diag, pd_err = _load_json(out_p / "posterior_diagnostics.json")
+    if pd_err:
+        errors.append(pd_err)
+
     engine_path: Path | None = None
     for cand in (
         app_p / "model" / "engine.py",
@@ -893,10 +897,11 @@ def extract_parameter_health(
         except Exception as exc:
             errors.append(f"{engine_path.name}: {exc}")
 
-    if cal is None:
+    if cal is None and post_diag is None:
         return (
             {
                 "calibration_exists": False,
+                "posterior_diagnostics_exists": False,
                 "engine_exists": engine_path is not None,
                 "has_burnin_check": False,
                 "burnin_check_status": None,
@@ -906,26 +911,52 @@ def extract_parameter_health(
                 "stage1_micro_declared": False,
                 "rhat_max": None,
                 "ess_min": None,
+                "convergence_source_mismatch": False,
             },
             errors,
         )
 
-    fixed_count, stage1_declared = _extract_fixed_params_info(cal)
-    rhat_max, ess_min = _extract_rhat_ess(cal)
-    has_burnin, burnin_status = _inspect_burnin_metadata(cal)
+    fixed_count, stage1_declared = _extract_fixed_params_info(cal) if cal is not None else (0, False)
+    cal_rhat, cal_ess = _extract_rhat_ess(cal) if cal is not None else (None, None)
+    pd_rhat, pd_ess = _extract_rhat_ess(post_diag) if post_diag is not None else (None, None)
+    has_burnin, burnin_status = _inspect_burnin_metadata(cal) if cal is not None else (False, None)
+
+    rhat_candidates = [v for v in (cal_rhat, pd_rhat) if v is not None]
+    ess_candidates = [v for v in (cal_ess, pd_ess) if v is not None]
+    rhat_max = max(rhat_candidates) if rhat_candidates else None
+    ess_min = min(ess_candidates) if ess_candidates else None
+
+    convergence_source_mismatch = False
+    if cal_rhat is not None and pd_rhat is not None:
+        if pd_rhat > 1.10 and (cal_rhat <= 1.10 or pd_rhat > cal_rhat + 0.05):
+            convergence_source_mismatch = True
+    if cal_ess is not None and pd_ess is not None:
+        if pd_ess < 500 and (cal_ess >= 500 or (cal_ess > 0 and pd_ess < 0.80 * cal_ess)):
+            convergence_source_mismatch = True
+    if convergence_source_mismatch:
+        errors.append(
+            f"convergence_source_mismatch: calibration.json (rhat={cal_rhat}, ess={cal_ess}) "
+            f"masks worse posterior_diagnostics.json (rhat={pd_rhat}, ess={pd_ess})"
+        )
 
     return (
         {
-            "calibration_exists": True,
+            "calibration_exists": cal is not None,
+            "posterior_diagnostics_exists": post_diag is not None,
             "engine_exists": engine_path is not None,
             "has_burnin_check": has_burnin,
             "burnin_check_status": burnin_status,
             "engine_has_burnin_or_equilibrium": engine_has_burnin,
-            "prior_posterior_tension_flags": _extract_tension_flags(cal),
+            "prior_posterior_tension_flags": _extract_tension_flags(cal) if cal is not None else [],
             "fixed_params_declared": fixed_count,
             "stage1_micro_declared": stage1_declared,
             "rhat_max": rhat_max,
             "ess_min": ess_min,
+            "calibration_rhat_max": cal_rhat,
+            "calibration_ess_min": cal_ess,
+            "posterior_diagnostics_rhat_max": pd_rhat,
+            "posterior_diagnostics_ess_min": pd_ess,
+            "convergence_source_mismatch": convergence_source_mismatch,
         },
         errors,
     )
@@ -1171,29 +1202,36 @@ def audit_study_dir(study_dir: Path | str, study_id: str | None = None) -> dict[
             if tc:
                 tier_counts = tc
 
+    gov_ess = gov.get("posterior_ess")
+    ph_ess = param_health.get("ess_min") if isinstance(param_health, dict) else None
+    ess_vals = [v for v in (gov_ess, ph_ess) if v is not None]
+    posterior_ess = min(ess_vals) if ess_vals else None
+
+    gov_rhat = gov.get("posterior_rhat")
+    ph_rhat = param_health.get("rhat_max") if isinstance(param_health, dict) else None
+    rhat_vals = [v for v in (gov_rhat, ph_rhat) if v is not None]
+    posterior_rhat = max(rhat_vals) if rhat_vals else None
+
     study_admission = gov.get("study_admission")
     if study_admission is None:
         hard_codes = verify_rep.get("hard_codes") if isinstance(verify_rep.get("hard_codes"), list) else []
         has_open_piv = open_pivotal_count is not None and open_pivotal_count > 0
+        convergence_failed = (
+            (posterior_rhat is not None and posterior_rhat > 1.20)
+            or (posterior_ess is not None and posterior_ess < 500)
+        )
         if meta.get("verify_ok") is False:
             if (
                 hard_codes == ["HOLDOUT_LOOKS_MISMATCH"]
                 and seal.get("frozen_integrity_ok") is True
                 and not has_open_piv
+                and not convergence_failed
             ):
                 study_admission = "admit_scoped"
             else:
                 study_admission = "exploratory_withheld"
         elif meta.get("verify_ok") is True:
-            study_admission = "pivotal_blocked" if has_open_piv else "admit_scoped"
-
-    posterior_ess = gov.get("posterior_ess")
-    if posterior_ess is None and isinstance(param_health, dict):
-        posterior_ess = param_health.get("ess_min")
-
-    posterior_rhat = gov.get("posterior_rhat")
-    if posterior_rhat is None and isinstance(param_health, dict):
-        posterior_rhat = param_health.get("rhat_max")
+            study_admission = "pivotal_blocked" if (has_open_piv or convergence_failed) else "admit_scoped"
 
     cost = meta.get("total_cost_usd")
     if cost is None:

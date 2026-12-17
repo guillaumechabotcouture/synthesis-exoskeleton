@@ -2724,5 +2724,48 @@ def test_multi_llm_code_review_regressions_docx_audit_invariance_and_questions(t
     assert "Auto-Retrieved Corpus Precedents" in out_txt and "10.1000/grid.1" in out_txt
 
 
+def test_posterior_diagnostics_catches_stale_calibration(tmp_path: Path) -> None:
+    """posterior_diagnostics.json worst-case Rhat/ESS overrides stale calibration.json without false alarms."""
+    # Case 1: Stale calibration.json masks severe non-convergence in posterior_diagnostics.json
+    s_bad = tmp_path / "sim-stale"
+    (s_bad / "output").mkdir(parents=True)
+    (s_bad / "v3_run_meta.json").write_text(json.dumps({"verify_ok": True}), encoding="utf-8")
+    (s_bad / "output" / "calibration.json").write_text(
+        json.dumps({"hypotheses": {"H1": {"rhat_max": 1.13, "ess": 709.0}}}),
+        encoding="utf-8",
+    )
+    (s_bad / "output" / "posterior_diagnostics.json").write_text(
+        json.dumps({"hypotheses": {"H1": {"rhat_max": 1.78, "ess": 251.0}}}),
+        encoding="utf-8",
+    )
+    res_bad = audit_study_dir(s_bad, study_id="sim-stale")
+    assert res_bad["posterior_rhat"] == pytest.approx(1.78)
+    assert res_bad["posterior_ess"] == pytest.approx(251.0)
+    assert res_bad["parameter_health"]["convergence_source_mismatch"] is True
+    assert any("convergence_source_mismatch" in e for e in res_bad["errors"])
+    assert res_bad["study_admission"] == "pivotal_blocked"
+    assert res_bad["quarantined"] is True
+
+    # Case 2: Both sources well converged — tightest metrics kept, no mismatch error raised
+    s_ok = tmp_path / "sim-clean"
+    (s_ok / "output").mkdir(parents=True)
+    (s_ok / "v3_run_meta.json").write_text(json.dumps({"verify_ok": True}), encoding="utf-8")
+    (s_ok / "output" / "calibration.json").write_text(
+        json.dumps({"hypotheses": {"H1": {"rhat_max": 1.02, "ess": 2144.0}}}),
+        encoding="utf-8",
+    )
+    (s_ok / "output" / "posterior_diagnostics.json").write_text(
+        json.dumps({"hypotheses": {"H1": {"rhat_max": 1.01, "ess": 1558.0}}}),
+        encoding="utf-8",
+    )
+    res_ok = audit_study_dir(s_ok, study_id="sim-clean")
+    assert res_ok["posterior_rhat"] == pytest.approx(1.02)
+    assert res_ok["posterior_ess"] == pytest.approx(1558.0)
+    assert res_ok["parameter_health"]["convergence_source_mismatch"] is False
+    assert res_ok["errors"] == []
+    assert res_ok["study_admission"] == "admit_scoped"
+
+
+
 
 
