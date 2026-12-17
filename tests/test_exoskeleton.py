@@ -1593,6 +1593,26 @@ def test_audit_blockers_burnin_fail_metrics_keys_zero_median_and_pivotal_parsing
     assert res4["parameter_health"]["has_burnin_check"] is False
 
 
+def test_bundle_hygiene_allows_holdout_py_and_prose_slash_lists(tmp_path: Path) -> None:
+    """Real-world smoke regression: model/holdout.py scorer code and prose 'all/home/work/school' must NOT false-positive."""
+    from exoskeleton.bundle import audit_bundle_hygiene, sanitize_local_paths
+
+    bnd = tmp_path / "bundle_smoke"
+    (bnd / "studies" / "sim-01" / "model").mkdir(parents=True)
+    (bnd / "studies" / "sim-01" / "model" / "holdout.py").write_text(
+        "# Pre-specified scorer; contact settings: all/home/work/school/others\n",
+        encoding="utf-8",
+    )
+    assert audit_bundle_hygiene(bnd) == []
+    # Real absolute /home/user paths ARE still caught and sanitized
+    assert sanitize_local_paths("all/home/work/school and /home/alice/repo") == "all/home/work/school and <user_home>/repo"
+    (bnd / "studies" / "sim-01" / "output").mkdir(parents=True)
+    (bnd / "studies" / "sim-01" / "output" / "holdout.csv").write_text("x\n1\n", encoding="utf-8")
+    errs = audit_bundle_hygiene(bnd)
+    assert any("holdout.csv" in e for e in errs)
+
+
+
 
 
 

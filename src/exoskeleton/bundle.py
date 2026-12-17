@@ -94,10 +94,12 @@ SECRET_PATTERNS = [
 ]
 
 _LOCAL_HOME_PATTERNS = [
-    re.compile(r"/Users/[^/\s\"'`<>|]+"),
-    re.compile(r"/home/[^/\s\"'`<>|]+"),
+    re.compile(r"(?<![A-Za-z0-9_.-])/Users/[^/\s\"'`<>|]+"),
+    re.compile(r"(?<![A-Za-z0-9_.-])/home/[^/\s\"'`<>|]+"),
     re.compile(r"[A-Za-z]:\\Users\\[^\\\s\"'`<>|]+"),
 ]
+
+_CODE_ONLY_EXTS = {".py", ".r", ".jl", ".m", ".stan", ".c", ".cpp"}
 
 TOP_STUDY_AUDIT_FILES = [
     "decision_contract.yaml",
@@ -141,7 +143,8 @@ def _forbidden_reason(p: Path, *, rel_to: Path | None = None) -> str | None:
     if name_low in FORBIDDEN_FILENAMES or name_low.startswith(".env."):
         return "sealed_or_redacted" if name_low in ("holdouts.csv", "holdout.csv") else "forbidden_file"
     if (
-        name_low.startswith(("holdouts.", "holdout.", "sealed_holdout", "withhold", "withheld"))
+        (name_low.startswith(("holdouts.", "holdout.")) and p.suffix.lower() not in _CODE_ONLY_EXTS)
+        or name_low.startswith(("sealed_holdout", "withhold", "withheld"))
         or "holdouts.csv" in name_low
         or "rct_holdout" in name_low
         or "local_redacted" in name_low
