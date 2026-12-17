@@ -2138,6 +2138,9 @@ def publish_release(
     build_docx: bool = False,
     zip_out: Path | str | None = None,
     strict_quarantine: bool = False,
+    lit_audit_log_path: Path | str | None = None,
+    strict_lit_audit: bool = False,
+    lit_audit_max_age_days: int = 90,
 ) -> dict[str, Any]:
     """Validate ledger, render Evidence Packets + Master Brief (free-form or YAML) + styled DOCX/ZIP."""
     safe_stem = _safe_filename_stem(brief_stem, "brief_stem")
@@ -2145,6 +2148,25 @@ def publish_release(
     errors = validate_ledger(ledger)
     if errors:
         raise ValueError("Cannot publish release — ledger validation failed:\n- " + "\n- ".join(errors))
+
+    lit_audit_status: dict[str, Any] | None = None
+    if lit_audit_log_path is not None:
+        from exoskeleton.lit_audit import check_lit_audit_log
+
+        lit_audit_status = check_lit_audit_log(
+            lit_audit_log_path,
+            max_age_days=lit_audit_max_age_days,
+            require_all_resolved=True,
+        )
+        if strict_lit_audit and not lit_audit_status["ok"]:
+            raise ValueError(
+                "Cannot publish release — external literature audit gate failed:\n- "
+                + "\n- ".join(lit_audit_status["errors"])
+            )
+    elif strict_lit_audit:
+        raise ValueError(
+            "Cannot publish release with strict_lit_audit=True — no lit_audit_log_path was provided."
+        )
 
     custom_brief_text: str | None = None
     if brief_md_path is not None:
@@ -2305,30 +2327,38 @@ def publish_release(
         allowed_files=set(release_files),
     )
 
-    zip_path: Path | None = None
-    if zip_out is not None:
-        zip_path = build_release_zip(dest, zip_out, include_files=release_files)
-
     has_references_section = bool(
         re.search(r"^#{1,3}\s+.*\b(References|Sources|Bibliography)\b", brief_md, re.MULTILINE | re.IGNORECASE)
     )
 
     review_provenance = summarize_review_provenance(ledger)
 
-    return {
+    publish_manifest_path = dest / "publish_manifest.json"
+    summary: dict[str, Any] = {
         "ok": True,
         "brief_mode": "freeform_md" if custom_brief_text is not None else "yaml_template",
         "out_dir": str(dest),
         "brief_md": str(brief_path),
         "index_md": str(index_path),
         "roadmap_md": str(roadmap_path) if roadmap_path else None,
+        "publish_manifest": str(publish_manifest_path),
         "has_references_section": has_references_section,
         "n_packets": len(claims),
         "n_figures": len(figures_manifest),
         "docx": str(docx_path) if docx_path else None,
-        "zip": str(zip_path) if zip_path else None,
+        "zip": str(Path(zip_out).resolve()) if zip_out is not None else None,
         "undefined_acronyms": undefined_acronyms,
         "quarantine_warnings": quarantine_warnings,
         "structure_warnings": structure_warnings,
         "review_provenance": review_provenance,
+        "lit_audit": lit_audit_status,
     }
+    publish_manifest_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    release_files.append(publish_manifest_path)
+
+    zip_path: Path | None = None
+    if zip_out is not None:
+        zip_path = build_release_zip(dest, zip_out, include_files=release_files)
+        summary["zip"] = str(zip_path)
+
+    return summary

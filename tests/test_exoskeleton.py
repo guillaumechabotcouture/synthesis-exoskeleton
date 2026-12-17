@@ -24,6 +24,14 @@ from exoskeleton.bundle import audit_bundle_hygiene, build_inspectable_bundle
 from exoskeleton.cli import _parse_critic_specs, main as cli_main
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.ledger import classify_author_type, export_snapshot, load_ledger, validate_ledger
+from exoskeleton.lit_audit import (
+    LIT_AUDIT_FAILURE_CLASSES,
+    check_lit_audit_log,
+    format_lit_audit_prompts_markdown,
+    init_lit_audit_log,
+    plan_lit_audit,
+    run_lit_audit_edison,
+)
 from exoskeleton.plan import _assemble_planning_context
 from exoskeleton.publish import compile_ir_blocks, publish_release
 from exoskeleton.rag import HybridRAG, normalize_ligatures
@@ -2764,6 +2772,643 @@ def test_posterior_diagnostics_catches_stale_calibration(tmp_path: Path) -> None
     assert res_ok["parameter_health"]["convergence_source_mismatch"] is False
     assert res_ok["errors"] == []
     assert res_ok["study_admission"] == "admit_scoped"
+
+
+def _write_lit_audit_synthetic_ledger(root: Path) -> Path:
+    """Create a purely synthetic, domain-agnostic ledger + questions + brief hitting all 5 failure classes."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "facts.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "facts": [
+                    {
+                        "id": "F1",
+                        "statement": (
+                            "Baseline membrane fouling rate was 24.5% (95% CI 20.1%–28.9%) across "
+                            "coastal desalination plants in the 2021 benchmark survey."
+                        ),
+                        "value": 24.5,
+                        "ci_low": 20.1,
+                        "ci_high": 28.9,
+                        "citation": "Keller et al. (2021), J. Water Eng., doi:10.1000/jwe.2021.11",
+                    },
+                    {
+                        "id": "F2",
+                        "statement": (
+                            "Phase 3 multi-site field trial of ceramic pre-filters has pending readout "
+                            "expected after 24-month follow-up."
+                        ),
+                        "citation": "DesalNet Registry NCT0009911 (ongoing)",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "studies.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "studies": [
+                    {
+                        "study_id": "sim-desal-01",
+                        "wave": "w1",
+                        "path": "sim-desal-01",
+                        "description": "Coupled energy and fouling cost model for municipal plants.",
+                    },
+                    {
+                        "study_id": "field-pilot-02",
+                        "wave": "w2",
+                        "path": "field-pilot-02",
+                        "status": "planned",
+                        "description": "Planned prospective field pilot measuring seasonal membrane wear.",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "claims.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "claims": [
+                    {
+                        "claim_id": "C1",
+                        "claim": (
+                            "This is the first multi-plant synthesis to test pulse-backwash scheduling; "
+                            "no published randomized field evaluations exist and zero prior head-to-head "
+                            "trials compare ceramic versus polymer membranes."
+                        ),
+                        "tier": "high_confidence",
+                        "origin_tag": "new_model_inference",
+                        "supported_by_studies": ["sim-desal-01"],
+                    },
+                    {
+                        "claim_id": "C2",
+                        "claim": (
+                            "Utilities should prioritize ceramic pre-filtration whenever electricity "
+                            "exceeds the $0.14/kWh break-even threshold, reducing incremental operating "
+                            "cost by 18.2% ($4.2M/yr) versus baseline polymer trains [1]."
+                        ),
+                        "tier": "high_confidence",
+                        "range_summary": "18.2% incremental cost reduction (95% CI 12.0%–24.5%)",
+                        "what_would_flip_it": (
+                            "If field cohort maintenance logs show ceramic cracking exceeds 6%/yr."
+                        ),
+                        "supported_by_facts": ["F1"],
+                        "supported_by_studies": ["sim-desal-01"],
+                    },
+                    {
+                        "claim_id": "C3",
+                        "claim": (
+                            "Long-term brine recovery efficiency remains untested in arid inland basins "
+                            "and requires a prospective follow-up field study."
+                        ),
+                        "tier": "evidence_limited",
+                        "supported_by_facts": ["F2"],
+                    },
+                    {
+                        "claim_id": "C-RET",
+                        "claim": "First-ever claim that was already retracted and must be ignored.",
+                        "tier": "retracted",
+                        "superseded_by": "C1",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "critiques.yaml").write_text(yaml.safe_dump({"critiques": []}), encoding="utf-8")
+    (root / "notes.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "notes": [
+                    {
+                        "note_id": "N1",
+                        "kind": "data_need",
+                        "targets": ["C3"],
+                        "text": "Empirical measurement of 3-year inverter thermal derating is missing.",
+                        "suggested_action": "Run a prospective 12-month field pilot on coastal inverters.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (root / "questions.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "questions": [
+                    {
+                        "question_id": "Q1",
+                        "question": "Does ceramic pre-filtration outperform polymer trains under high salinity?",
+                        "known_before": "Prior empirical comparisons: none exist in coastal utility logs.",
+                        "approach": "Couple energy model with benchmark fouling anchors.",
+                        "still_unknown": "Prospective 5-year membrane replacement intervals in turbid waters.",
+                        "evidence_strong": ["C2", "F1"],
+                        "answer_status": "empirical_gap",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    brief_md = root / "draft_brief.md"
+    brief_md.write_text(
+        "# Municipal Desalination Synthesis\n\n"
+        "## Executive Decision Playbook\n\n"
+        "Do not deploy polymer-only trains when tariff exceeds the $0.14/kWh break-even gate.\n\n"
+        "## Research Agenda & Open Questions\n\n"
+        "- A prospective multi-utility pilot is warranted to measure brine corrosion rates.\n\n"
+        "## References\n\n"
+        "1. Keller et al. (2021). First benchmark survey of zero-discharge membranes.\n",
+        encoding="utf-8",
+    )
+    return brief_md
+
+
+def test_lit_audit_plan_init_and_check_all_five_classes(tmp_path: Path) -> None:
+    """plan_lit_audit covers all 5 failure classes deterministically; init + check enforce resolution & freshness."""
+    ledger_dir = tmp_path / "ledger"
+    brief_md = _write_lit_audit_synthetic_ledger(ledger_dir)
+    plan_dir = tmp_path / "audit_plan"
+
+    plan1 = plan_lit_audit(
+        ledger_dir,
+        brief_md=brief_md,
+        max_queries=10,
+        out_dir=plan_dir,
+        reference_year=2026,
+    )
+    plan2 = plan_lit_audit(
+        ledger_dir,
+        brief_md=brief_md,
+        max_queries=10,
+        reference_year=2026,
+    )
+
+    # Deterministic output & file creation
+    assert plan1["queries"] == plan2["queries"]
+    assert 5 <= plan1["n_queries"] <= 10
+    assert (plan_dir / "lit_audit_plan.json").is_file()
+    assert (plan_dir / "lit_audit_prompts.md").is_file()
+
+    # All 5 systematic failure classes covered
+    for cls in LIT_AUDIT_FAILURE_CLASSES:
+        assert plan1["counts_by_class"][cls] >= 1, f"Missing class {cls}"
+
+    # Retracted claim C-RET must NOT be planned; References section must NOT leak into brief queries
+    all_src_ids = {sid for q in plan1["queries"] for sid in q["source_ids"]}
+    assert "C-RET" not in all_src_ids
+    assert all("zero-discharge membranes" not in q["target_excerpt"] for q in plan1["queries"])
+
+    # precedent_novelty recommends PRECEDENT; other 4 recommend LITERATURE_HIGH
+    for q in plan1["queries"]:
+        if q["failure_class"] == "precedent_novelty":
+            assert q["job_type"] == "precedent"
+            assert q["recommended_edison_job"] == "PRECEDENT"
+        else:
+            assert q["job_type"] == "literature_high"
+            assert q["recommended_edison_job"] == "LITERATURE_HIGH"
+
+    prompts_md = (plan_dir / "lit_audit_prompts.md").read_text(encoding="utf-8")
+    assert "## Coverage by Systematic Failure Class" in prompts_md
+    assert "PRECEDENT" in prompts_md and "LITERATURE_HIGH" in prompts_md
+    assert format_lit_audit_prompts_markdown(plan1) == prompts_md
+
+    # questions.yaml-only directory also works cleanly
+    q_only = tmp_path / "q_only"
+    q_only.mkdir()
+    (q_only / "questions.yaml").write_text(
+        (ledger_dir / "questions.yaml").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    q_plan = plan_lit_audit(q_only, max_queries=5, reference_year=2026)
+    assert q_plan["counts_by_class"]["precedent_novelty"] >= 1
+    assert q_plan["counts_by_class"]["field_agenda_obsolescence"] >= 1
+
+    # init_lit_audit_log scaffolds clean editable YAML and guards against accidental overwrite
+    log_yaml = tmp_path / "lit_audit_log.yaml"
+    init_res = init_lit_audit_log(plan_dir / "lit_audit_plan.json", log_yaml)
+    assert init_res["n_entries"] == plan1["n_queries"]
+    assert log_yaml.is_file()
+    with pytest.raises(FileExistsError):
+        init_lit_audit_log(plan_dir / "lit_audit_plan.json", log_yaml)
+
+    # Freshly initialized log has all open items -> fails when require_all_resolved=True, warns when False
+    chk_open = check_lit_audit_log(log_yaml, max_age_days=90, require_all_resolved=True)
+    assert chk_open["ok"] is False
+    assert chk_open["counts"]["open"] == plan1["n_queries"]
+    chk_allow_open = check_lit_audit_log(log_yaml, max_age_days=90, require_all_resolved=False)
+    assert chk_allow_open["ok"] is True
+    assert len(chk_allow_open["warnings"]) == plan1["n_queries"]
+
+    # Check valid log (validated + patched + deferred_with_rationale), stale date, and missing rationale
+    ref_today = dt.date(2026, 6, 15)
+    valid_log = tmp_path / "valid_log.yaml"
+    valid_log.write_text(
+        yaml.safe_dump(
+            {
+                "entries": [
+                    {
+                        "id": "LA-01",
+                        "query": "Has anyone published ceramic vs polymer head-to-head tests?",
+                        "date": "2026-06-10",
+                        "backend": "edison",
+                        "status": "validated",
+                        "resolution_note": "Confirmed no prior head-to-head municipal trial (0 hits).",
+                    },
+                    {
+                        "id": "LA-02",
+                        "query": "Check latest 2-year fouling benchmark.",
+                        "date": dt.date(2026, 5, 20),
+                        "backend": "semantic_scholar",
+                        "status": "patched",
+                        "resolution_note": "Updated F1 with 2025 benchmark (22.8%, doi:10.1000/jwe.2025.4).",
+                    },
+                    {
+                        "id": "LA-03",
+                        "query": "Check inland arid brine corrosion pilots.",
+                        "date": "2026-06-12",
+                        "backend": None,
+                        "status": "deferred_with_rationale",
+                        "resolution_note": "Out of scope for coastal v1 release; queued for inland v2 wave.",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_valid = check_lit_audit_log(valid_log, max_age_days=90, today=ref_today)
+    assert res_valid["ok"] is True
+    assert res_valid["errors"] == []
+    assert res_valid["counts"]["validated"] == 1
+    assert res_valid["counts"]["patched"] == 1
+    assert res_valid["counts"]["deferred_with_rationale"] == 1
+    assert res_valid["counts"]["resolved"] == 3
+    assert res_valid["counts"]["stale"] == 0
+
+    # JSON log format is equally supported
+    valid_json_log = tmp_path / "valid_log.json"
+    valid_json_log.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "id": "LA-01",
+                        "query": "Check denominator fidelity of F1.",
+                        "date": "2026-06-01",
+                        "backend": "pubmed",
+                        "status": "validated",
+                        "resolution_note": "Matched Table 2 primary denominator exactly.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert check_lit_audit_log(valid_json_log, max_age_days=90, today=ref_today)["ok"] is True
+
+    # Stale date (> max_age_days) fails cleanly
+    stale_log = tmp_path / "stale_log.yaml"
+    stale_log.write_text(
+        yaml.safe_dump(
+            {
+                "entries": [
+                    {
+                        "id": "LA-01",
+                        "query": "Check fouling benchmark.",
+                        "date": "2025-12-01",
+                        "backend": "edison",
+                        "status": "validated",
+                        "resolution_note": "Confirmed in late 2025.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_stale = check_lit_audit_log(stale_log, max_age_days=90, today=ref_today)
+    assert res_stale["ok"] is False
+    assert res_stale["counts"]["stale"] == 1
+    assert any("exceeds max_age_days=90" in e for e in res_stale["errors"])
+
+    # Missing rationale on deferred_with_rationale and missing backend/note on validated fail cleanly
+    missing_rat_log = tmp_path / "missing_rationale.yaml"
+    missing_rat_log.write_text(
+        yaml.safe_dump(
+            {
+                "entries": [
+                    {
+                        "id": "LA-01",
+                        "query": "Check deferred pilot.",
+                        "date": "2026-06-10",
+                        "backend": None,
+                        "status": "deferred_with_rationale",
+                        "resolution_note": "   ",
+                    },
+                    {
+                        "id": "LA-02",
+                        "query": "Check validated benchmark without backend.",
+                        "date": "2026-06-10",
+                        "backend": "",
+                        "status": "validated",
+                        "resolution_note": "Checked.",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_miss = check_lit_audit_log(missing_rat_log, max_age_days=90, today=ref_today)
+    assert res_miss["ok"] is False
+    assert any("LA-01" in e and "rationale" in e for e in res_miss["errors"])
+    assert any("LA-02" in e and "backend" in e for e in res_miss["errors"])
+
+
+def test_lit_audit_cli_and_publish_gate(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """CLI `lit-audit plan|check` and `publish --lit-audit-log --strict-lit-audit` work end-to-end."""
+    ledger_dir = tmp_path / "ledger"
+    brief_md = _write_lit_audit_synthetic_ledger(ledger_dir)
+    plan_out = tmp_path / "plan_out"
+    log_yaml = tmp_path / "lit_audit_log.yaml"
+
+    # 1. CLI `lit-audit plan` with -o and --init-log
+    rc_plan = cli_main(
+        [
+            "lit-audit",
+            "plan",
+            str(ledger_dir),
+            "--brief-md",
+            str(brief_md),
+            "-o",
+            str(plan_out),
+            "--init-log",
+            str(log_yaml),
+        ]
+    )
+    assert rc_plan == 0
+    assert (plan_out / "lit_audit_plan.json").is_file()
+    assert (plan_out / "lit_audit_prompts.md").is_file()
+    assert log_yaml.is_file()
+    capsys.readouterr()
+
+    # 2. CLI `lit-audit check` fails on open scaffolded log
+    assert cli_main(["lit-audit", "check", str(log_yaml)]) == 1
+    out_fail = capsys.readouterr().out
+    assert "FAIL" in out_fail
+
+    # 3. Publish WITHOUT --strict-lit-audit succeeds and records lit_audit status in publish_manifest.json
+    rel_warn = tmp_path / "rel_warn"
+    summary_warn = publish_release(
+        ledger_dir,
+        rel_warn,
+        lit_audit_log_path=log_yaml,
+        strict_lit_audit=False,
+    )
+    manifest_warn = json.loads((rel_warn / "publish_manifest.json").read_text(encoding="utf-8"))
+    assert summary_warn["lit_audit"]["ok"] is False
+    assert manifest_warn["lit_audit"]["ok"] is False
+    assert manifest_warn["lit_audit"]["counts"]["open"] >= 1
+
+    # 4. Publish WITH --strict-lit-audit fails loudly on open log (both Python API and CLI)
+    with pytest.raises(ValueError, match="external literature audit gate failed"):
+        publish_release(
+            ledger_dir,
+            tmp_path / "rel_blocked",
+            lit_audit_log_path=log_yaml,
+            strict_lit_audit=True,
+        )
+    assert (
+        cli_main(
+            [
+                "publish",
+                str(ledger_dir),
+                str(tmp_path / "rel_cli_blocked"),
+                "--lit-audit-log",
+                str(log_yaml),
+                "--strict-lit-audit",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+
+    # Strict flag without a log path also fails loudly
+    with pytest.raises(ValueError, match="no lit_audit_log_path"):
+        publish_release(ledger_dir, tmp_path / "rel_nolog", strict_lit_audit=True)
+
+    # 5. Resolve all entries in log_yaml with today's date -> CLI check & strict publish both PASS
+    log_doc = yaml.safe_load(log_yaml.read_text(encoding="utf-8"))
+    today_iso = dt.date.today().isoformat()
+    for ent in log_doc["entries"]:
+        ent["date"] = today_iso
+        ent["backend"] = "edison"
+        ent["status"] = "validated"
+        ent["resolution_note"] = "Verified against external peer-reviewed search."
+    log_yaml.write_text(yaml.safe_dump(log_doc, sort_keys=False), encoding="utf-8")
+
+    assert cli_main(["lit-audit", "check", str(log_yaml), "--max-age-days", "90", "--strict"]) == 0
+    assert "PASS" in capsys.readouterr().out
+
+    # Test --strict catches warnings (deferred_with_rationale without date)
+    warn_log = tmp_path / "warn_only.yaml"
+    warn_log.write_text(
+        yaml.safe_dump(
+            {
+                "entries": [
+                    {
+                        "id": "LA-01",
+                        "query": "Deferred query.",
+                        "date": None,
+                        "backend": None,
+                        "status": "deferred_with_rationale",
+                        "resolution_note": "Deferred to phase 2 with explicit scope note.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert cli_main(["lit-audit", "check", str(warn_log)]) == 0
+    assert cli_main(["lit-audit", "check", str(warn_log), "--strict"]) == 1
+    capsys.readouterr()
+
+    rel_ok = tmp_path / "rel_ok"
+    zip_ok = tmp_path / "rel_ok.zip"
+    rc_pub = cli_main(
+        [
+            "publish",
+            str(ledger_dir),
+            str(rel_ok),
+            "--lit-audit-log",
+            str(log_yaml),
+            "--strict-lit-audit",
+            "--zip-out",
+            str(zip_ok),
+        ]
+    )
+    assert rc_pub == 0
+    manifest_ok = json.loads((rel_ok / "publish_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_ok["lit_audit"]["ok"] is True
+    assert manifest_ok["lit_audit"]["counts"]["validated"] == len(log_doc["entries"])
+    with zipfile.ZipFile(zip_ok) as zf:
+        assert "publish_manifest.json" in zf.namelist()
+
+
+def test_run_lit_audit_edison_lazy_import_mocked_and_cached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """run_lit_audit_edison fails cleanly without dep/key, maps JobNames, caches <id>.json/.md, and runs offline."""
+    import builtins
+    import sys
+    import types
+
+    plan_path = tmp_path / "lit_audit_plan.json"
+    plan_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "queries": [
+                    {
+                        "id": "LA-01",
+                        "failure_class": "precedent_novelty",
+                        "job_type": "precedent",
+                        "source_ids": ["C1"],
+                        "query": "Has anyone published head-to-head ceramic vs polymer utility tests?",
+                    },
+                    {
+                        "id": "LA-02",
+                        "failure_class": "recent_readout_staleness",
+                        "job_type": "literature_high",
+                        "source_ids": ["F1"],
+                        "query": "Search 2024-2026 literature for updated membrane fouling benchmarks.",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Missing edison_client gives helpful install + env var error
+    monkeypatch.delitem(sys.modules, "edison_client", raising=False)
+    real_import = builtins.__import__
+
+    def _block_edison(name, *args, **kwargs):
+        if name == "edison_client" or name.startswith("edison_client."):
+            raise ImportError("No module named 'edison_client'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_edison)
+    with pytest.raises(RuntimeError, match="edison-client"):
+        run_lit_audit_edison(plan_path, tmp_path / "no_dep")
+    # CLI run surfaces clean error code 1
+    assert cli_main(["lit-audit", "run", str(plan_path), "-o", str(tmp_path / "no_dep_cli")]) == 1
+    assert "EDISON_PLATFORM_API_KEY" in capsys.readouterr().err
+
+    # 2. Inject mocked edison_client module (restore real __import__ first)
+    monkeypatch.setattr(builtins, "__import__", real_import)
+    calls: list[dict[str, object]] = []
+
+    class FakeJobNames:
+        PRECEDENT = "JOB_ENUM_PRECEDENT"
+        LITERATURE_HIGH = "JOB_ENUM_LITERATURE_HIGH"
+
+    class FakeResponse:
+        def __init__(self, task_id: str, answer: str, formatted_answer: str) -> None:
+            self.task_id = task_id
+            self.status = "completed"
+            self.success = True
+            self.answer = answer
+            self.formatted_answer = formatted_answer
+
+    class FakeEdisonClient:
+        def __init__(self, api_key: str | None = None) -> None:
+            self.api_key = api_key
+
+        def run_tasks_until_done(self, task_data: dict[str, object], timeout: int | None = None):
+            calls.append({"api_key": self.api_key, "task_data": task_data, "timeout": timeout})
+            job = task_data["name"]
+            if job == FakeJobNames.PRECEDENT:
+                return [
+                    FakeResponse(
+                        "task-prec-1",
+                        "No prior head-to-head utility trial identified.",
+                        "## Precedent Result\nNo prior head-to-head utility trial identified [1].",
+                    )
+                ]
+            return [
+                FakeResponse(
+                    "task-lit-2",
+                    "Updated 2025 fouling benchmark is 22.8%.",
+                    "## Literature Synthesis\nUpdated 2025 fouling benchmark is 22.8% (doi:10.1000/jwe.2025.4).",
+                )
+            ]
+
+    fake_mod = types.ModuleType("edison_client")
+    fake_mod.EdisonClient = FakeEdisonClient  # type: ignore[attr-defined]
+    fake_mod.JobNames = FakeJobNames  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "edison_client", fake_mod)
+
+    # Missing API key raises clean RuntimeError
+    monkeypatch.delenv("EDISON_PLATFORM_API_KEY", raising=False)
+    monkeypatch.delenv("EDISON_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="EDISON_PLATFORM_API_KEY"):
+        run_lit_audit_edison(plan_path, tmp_path / "no_key")
+
+    # 3. Live-mocked run with EDISON_PLATFORM_API_KEY maps job types and writes cache files
+    monkeypatch.setenv("EDISON_PLATFORM_API_KEY", "test-key-synthetic")
+    out_dir = tmp_path / "edison_out"
+    res1 = run_lit_audit_edison(plan_path, out_dir, max_concurrent=2, timeout=120)
+    assert res1["ok"] is True
+    assert res1["n_queries"] == 2
+    assert res1["n_ok"] == 2
+    assert res1["n_cached"] == 0
+    assert len(calls) == 2
+    assert {c["task_data"]["name"] for c in calls} == {
+        FakeJobNames.PRECEDENT,
+        FakeJobNames.LITERATURE_HIGH,
+    }
+    assert all(c["timeout"] == 120 and c["api_key"] == "test-key-synthetic" for c in calls)
+    assert (out_dir / "LA-01.json").is_file() and (out_dir / "LA-01.md").is_file()
+    assert (out_dir / "LA-02.json").is_file() and (out_dir / "LA-02.md").is_file()
+    assert (out_dir / "lit_audit_results.json").is_file()
+    assert "Precedent Result" in (out_dir / "LA-01.md").read_text(encoding="utf-8")
+
+    # 4. Second run hits disk cache -> 0 new API calls! Also works via CLI `lit-audit run`
+    res2 = run_lit_audit_edison(plan_path, out_dir, max_concurrent=2, timeout=120)
+    assert res2["ok"] is True
+    assert res2["n_cached"] == 2
+    assert len(calls) == 2  # unchanged!
+
+    # Fallback env var EDISON_API_KEY also works via CLI
+    monkeypatch.delenv("EDISON_PLATFORM_API_KEY", raising=False)
+    monkeypatch.setenv("EDISON_API_KEY", "fallback-key-synthetic")
+    rc_run = cli_main(["lit-audit", "run", str(plan_path), "-o", str(out_dir), "--backend", "edison"])
+    assert rc_run == 0
+    assert len(calls) == 2  # still cached!
+    capsys.readouterr()
+
+    # 5. Failed query is NOT cached as ok=True and is retried cleanly on rerun while sibling stays cached
+    fail_once = {"flag": True}
+
+    class FlakyEdisonClient:
+        def __init__(self, api_key: str | None = None) -> None:
+            self.api_key = api_key
+
+        def run_tasks_until_done(self, task_data: dict[str, object]):
+            if task_data["name"] == FakeJobNames.LITERATURE_HIGH and fail_once["flag"]:
+                fail_once["flag"] = False
+                raise RuntimeError("transient upstream timeout")
+            return [FakeResponse("task-retry-ok", "Recovered answer.", "Recovered formatted answer.")]
+
+    fake_mod.EdisonClient = FlakyEdisonClient  # type: ignore[attr-defined]
+    flaky_dir = tmp_path / "flaky_out"
+    r_fail = run_lit_audit_edison(plan_path, flaky_dir, max_concurrent=1)
+    assert r_fail["ok"] is False and r_fail["n_ok"] == 1 and r_fail["n_failed"] == 1
+    r_recover = run_lit_audit_edison(plan_path, flaky_dir, max_concurrent=1)
+    assert r_recover["ok"] is True and r_recover["n_ok"] == 2 and r_recover["n_cached"] == 1
+
+
 
 
 

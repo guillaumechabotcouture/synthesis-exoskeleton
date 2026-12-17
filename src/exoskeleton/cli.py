@@ -13,6 +13,14 @@ from exoskeleton.charts import generate_standard_charts
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.iterate import IterateConfig, run_hybrid_iteration
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
+from exoskeleton.lit_audit import (
+    _write_lit_audit_log_payload,
+    check_lit_audit_log,
+    format_lit_audit_prompts_markdown,
+    init_lit_audit_log,
+    plan_lit_audit,
+    run_lit_audit_edison,
+)
 from exoskeleton.plan import PlanConfig, run_epistemic_plan
 from exoskeleton.publish import compile_docx, publish_release
 from exoskeleton.questions import (
@@ -177,6 +185,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail loudly if headline claims or brief sections leak modeled policy magnitudes from withheld/blocked studies.",
     )
+    p_pub.add_argument(
+        "--lit-audit-log",
+        help="Optional external literature audit log (.yaml/.json) checked and embedded in publish_manifest.json.",
+    )
+    p_pub.add_argument(
+        "--strict-lit-audit",
+        action="store_true",
+        help="Fail loudly if --lit-audit-log is missing or has open, unresolved, or stale external recall queries.",
+    )
+    p_pub.add_argument(
+        "--lit-audit-max-age-days",
+        type=int,
+        default=90,
+        help="Max age in days for --lit-audit-log entries before flagging as stale (default: 90).",
+    )
 
     p_doc = sub.add_parser("docx", help="Compile any free-form Markdown brief (+ figures) into a styled Word .docx.")
     p_doc.add_argument("md_path", help="Path to Markdown file.")
@@ -253,6 +276,45 @@ def main(argv: list[str] | None = None) -> int:
     p_pl.add_argument("--no-resolve-lookups", action="store_true", help="Skip Stage 2 live web lookup execution (offline mode).")
     p_pl.add_argument("--max-lookups", type=int, default=6, help="Maximum Bucket-1 existing-data lookups to resolve (default: 6).")
     p_pl.add_argument("--no-resume", action="store_true", help="Ignore existing checkpoints in out_dir/checkpoints/.")
+
+    p_la = sub.add_parser(
+        "lit-audit",
+        help="External adversarial literature & precedent recall gate (plan -> run -> check).",
+    )
+    la_sub = p_la.add_subparsers(dest="lit_audit_command", required=True)
+
+    p_la_plan = la_sub.add_parser(
+        "plan",
+        help="Deterministically generate an external literature & precedent recall plan across 5 failure classes.",
+    )
+    p_la_plan.add_argument("ledger_dir", help="Path to local YAML ledger directory.")
+    p_la_plan.add_argument("--brief-md", help="Optional draft/published brief Markdown file to scan alongside the ledger.")
+    p_la_plan.add_argument("--questions", help="Optional questions.yaml path (auto-detected in ledger_dir if present).")
+    p_la_plan.add_argument("--max-queries", type=int, default=12, help="Maximum planned external recall queries (default: 12).")
+    p_la_plan.add_argument("-o", "--output", help="Optional output directory for lit_audit_plan.json and lit_audit_prompts.md.")
+    p_la_plan.add_argument("--init-log", help="Optional path to scaffold an editable lit_audit_log.yaml from the generated plan.")
+    p_la_plan.add_argument("--overwrite-log", action="store_true", help="Overwrite an existing file at --init-log.")
+    p_la_plan.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+
+    p_la_run = la_sub.add_parser(
+        "run",
+        help="Execute a generated lit_audit_plan.json against an optional live external backend (e.g. edison).",
+    )
+    p_la_run.add_argument("plan_path", help="Path to lit_audit_plan.json.")
+    p_la_run.add_argument("-o", "--output", required=True, help="Output directory for cached <id>.json/<id>.md and lit_audit_results.json.")
+    p_la_run.add_argument("--backend", choices=["edison"], default="edison", help="External search backend (default: edison).")
+    p_la_run.add_argument("--max-concurrent", type=int, default=4, help="Maximum concurrent queries (default: 4).")
+    p_la_run.add_argument("--timeout", type=int, default=2400, help="Per-query timeout in seconds (default: 2400).")
+
+    p_la_chk = la_sub.add_parser(
+        "check",
+        help="Validate that a lit_audit_log.yaml/.json has resolved, fresh, rationale-backed external recall entries.",
+    )
+    p_la_chk.add_argument("log_path", help="Path to lit_audit_log.yaml or lit_audit_log.json.")
+    p_la_chk.add_argument("--max-age-days", type=int, default=90, help="Max age in days before entries are flagged stale (default: 90).")
+    p_la_chk.add_argument("--strict", action="store_true", help="Fail on warnings as well as errors.")
+    p_la_chk.add_argument("--allow-open", action="store_true", help="Downgrade 'open' entries from errors to warnings.")
+    p_la_chk.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
 
     args = parser.parse_args(argv)
 
@@ -469,20 +531,27 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "publish":
-        summary = publish_release(
-            args.ledger_dir,
-            args.out_dir,
-            brief_md_path=args.brief_md,
-            studies_audit_path=args.studies_audit,
-            narrative_path=args.narrative,
-            rag_hits_path=args.rag_hits,
-            figures_dir=args.figures_dir,
-            next_steps_path=args.next_steps,
-            brief_stem=args.brief_stem,
-            build_docx=args.docx,
-            zip_out=args.zip_out,
-            strict_quarantine=args.strict_quarantine,
-        )
+        try:
+            summary = publish_release(
+                args.ledger_dir,
+                args.out_dir,
+                brief_md_path=args.brief_md,
+                studies_audit_path=args.studies_audit,
+                narrative_path=args.narrative,
+                rag_hits_path=args.rag_hits,
+                figures_dir=args.figures_dir,
+                next_steps_path=args.next_steps,
+                brief_stem=args.brief_stem,
+                build_docx=args.docx,
+                zip_out=args.zip_out,
+                strict_quarantine=args.strict_quarantine,
+                lit_audit_log_path=args.lit_audit_log,
+                strict_lit_audit=args.strict_lit_audit,
+                lit_audit_max_age_days=args.lit_audit_max_age_days,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            print(f"[exoskeleton publish] FAIL: {exc}", file=sys.stderr)
+            return 1
         print(json.dumps(summary, indent=2))
         return 0
 
@@ -665,6 +734,99 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         return 0 if res.ok else 1
+
+    if args.command == "lit-audit":
+        if args.lit_audit_command == "plan":
+            plan = plan_lit_audit(
+                args.ledger_dir,
+                brief_md=args.brief_md,
+                max_queries=args.max_queries,
+                out_dir=args.output,
+                questions_yaml=args.questions,
+            )
+            log_info: dict[str, object] | None = None
+            if args.init_log:
+                if args.output and plan.get("plan_path"):
+                    log_info = init_lit_audit_log(
+                        plan["plan_path"],
+                        args.init_log,
+                        overwrite=bool(args.overwrite_log),
+                    )
+                else:
+                    log_info = _write_lit_audit_log_payload(
+                        plan,
+                        args.init_log,
+                        plan_source="lit_audit_plan.json",
+                        overwrite=bool(args.overwrite_log),
+                    )
+                plan["init_log"] = log_info
+            if args.as_json:
+                print(json.dumps(plan, indent=2))
+            elif args.output:
+                print(
+                    f"[exoskeleton lit-audit plan] Planned {plan['n_queries']} queries "
+                    f"across classes {plan['counts_by_class']}"
+                )
+                print(f"  plan   -> {plan['plan_path']}")
+                print(f"  prompts-> {plan['prompts_path']}")
+                if log_info:
+                    print(f"  log    -> {log_info['log_path']} ({log_info['n_entries']} entries)")
+            else:
+                print(format_lit_audit_prompts_markdown(plan))
+                if log_info:
+                    print(
+                        f"[exoskeleton lit-audit plan] Scaffolded audit log -> {log_info['log_path']}",
+                        file=sys.stderr,
+                    )
+            return 0
+
+        if args.lit_audit_command == "run":
+            if args.backend != "edison":
+                print(f"[exoskeleton lit-audit run] Unsupported backend: {args.backend}", file=sys.stderr)
+                return 2
+            try:
+                res = run_lit_audit_edison(
+                    args.plan_path,
+                    args.output,
+                    max_concurrent=args.max_concurrent,
+                    timeout=args.timeout,
+                )
+            except (RuntimeError, ValueError, FileNotFoundError) as exc:
+                print(f"[exoskeleton lit-audit run] ERROR: {exc}", file=sys.stderr)
+                return 1
+            print(json.dumps(res, indent=2))
+            return 0 if res["ok"] else 1
+
+        if args.lit_audit_command == "check":
+            try:
+                res = check_lit_audit_log(
+                    args.log_path,
+                    max_age_days=args.max_age_days,
+                    require_all_resolved=not bool(args.allow_open),
+                )
+            except (ValueError, FileNotFoundError) as exc:
+                print(f"[exoskeleton lit-audit check] ERROR: {exc}", file=sys.stderr)
+                return 1
+            passed = bool(res["ok"]) and not (args.strict and bool(res["warnings"]))
+            if args.as_json:
+                out_payload = dict(res)
+                out_payload["strict"] = bool(args.strict)
+                out_payload["passed"] = passed
+                print(json.dumps(out_payload, indent=2))
+            else:
+                status = "PASS" if passed else "FAIL"
+                c = res["counts"]
+                print(
+                    f"[exoskeleton lit-audit check] {status} — total={c['total']} "
+                    f"validated={c['validated']} patched={c['patched']} "
+                    f"deferred={c['deferred_with_rationale']} open={c['open']} stale={c['stale']} "
+                    f"errors={len(res['errors'])} warnings={len(res['warnings'])}"
+                )
+                for err in res["errors"]:
+                    print(f"  ERROR: {err}")
+                for warn in res["warnings"]:
+                    print(f"  WARN : {warn}")
+            return 0 if passed else 1
 
     return 2
 
