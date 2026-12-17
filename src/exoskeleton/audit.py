@@ -1334,8 +1334,17 @@ def _extract_invariance_tokens(md_text: str) -> tuple[set[str], set[str]]:
     return numbers, citations
 
 
-def check_numeric_invariance(before_md: str, after_md: str) -> dict[str, Any]:
-    """Verify a prose polish pass neither dropped nor hallucinated salient numbers or citations."""
+def check_numeric_invariance(
+    before_md: str,
+    after_md: str,
+    *,
+    allow_additions: bool = False,
+) -> dict[str, Any]:
+    """Verify a prose polish pass neither dropped nor hallucinated salient numbers or citations.
+
+    When `allow_additions=True`, `ok` checks strictly that no verified numbers or citations were
+    dropped while still surfacing `added_numbers` / `added_citations` for targeted skeptic review.
+    """
     before_nums, before_cites = _extract_invariance_tokens(before_md)
     after_nums, after_cites = _extract_invariance_tokens(after_md)
 
@@ -1344,10 +1353,183 @@ def check_numeric_invariance(before_md: str, after_md: str) -> dict[str, Any]:
     missing_citations = sorted(before_cites - after_cites)
     added_citations = sorted(after_cites - before_cites)
 
+    ok = (
+        not (missing_numbers or missing_citations)
+        if allow_additions
+        else not (missing_numbers or added_numbers or missing_citations or added_citations)
+    )
     return {
-        "ok": not (missing_numbers or added_numbers or missing_citations or added_citations),
+        "ok": ok,
         "missing_numbers": missing_numbers,
         "added_numbers": added_numbers,
         "missing_citations": missing_citations,
         "added_citations": added_citations,
     }
+
+
+def audit_document_structure(
+    md_text: str,
+    *,
+    base_dir: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministic structural hygiene check for compiled Markdown briefs.
+
+    Catches recurring restructuring bugs automatically:
+      1. Duplicate headings (e.g., two `## Appendix E` sections).
+      2. Non-sequential or duplicated `Figure N` captions (`1..K`).
+      3. Malformed `![...` image lines or missing referenced image files (when `base_dir` is given).
+      4. Dangling `Chapter N`, `Appendix X`, or `Table N.M` references lacking a matching heading/label.
+    """
+    warnings: list[dict[str, Any]] = []
+    lines = md_text.splitlines()
+    base = Path(base_dir).resolve() if base_dir is not None else None
+
+    seen_top_headings: dict[str, int] = {}
+    seen_scoped_headings: dict[tuple[str, int, str], int] = {}
+    current_h2 = ""
+    current_h3 = ""
+    declared_chapters: set[int] = set()
+    declared_appendices: set[str] = set()
+    declared_tables: set[str] = set()
+    fig_nums: list[tuple[int, int]] = []
+
+    for lineno, raw in enumerate(lines, start=1):
+        s = raw.strip()
+        m_h = re.match(r"^(#{1,4})\s+(.+)$", s)
+        if m_h:
+            level = len(m_h.group(1))
+            title = m_h.group(2).strip()
+            norm_key = re.sub(r"\s+", " ", title).lower()
+            if level <= 2:
+                if norm_key in seen_top_headings:
+                    warnings.append(
+                        {
+                            "kind": "duplicate_heading",
+                            "line": lineno,
+                            "message": f"Duplicate heading '{title}' (first seen on line {seen_top_headings[norm_key]}).",
+                        }
+                    )
+                else:
+                    seen_top_headings[norm_key] = lineno
+                if level == 2:
+                    current_h2 = norm_key
+                    current_h3 = ""
+                else:
+                    current_h2 = ""
+                    current_h3 = ""
+            else:
+                scope = current_h2 if level == 3 else f"{current_h2} > {current_h3}"
+                scoped_key = (scope, level, norm_key)
+                if scoped_key in seen_scoped_headings:
+                    warnings.append(
+                        {
+                            "kind": "duplicate_heading",
+                            "line": lineno,
+                            "message": (
+                                f"Duplicate subheading '{title}' within the same section "
+                                f"(first seen on line {seen_scoped_headings[scoped_key]})."
+                            ),
+                        }
+                    )
+                else:
+                    seen_scoped_headings[scoped_key] = lineno
+                if level == 3:
+                    current_h3 = norm_key
+
+            m_ch = re.match(r"^Chapter\s+(\d+)\b", title, re.IGNORECASE)
+            if m_ch:
+                declared_chapters.add(int(m_ch.group(1)))
+            m_app = re.match(r"^Appendix\s+([A-Z])\b", title)
+            if m_app:
+                declared_appendices.add(m_app.group(1))
+
+        # Explicit table labels/captions (e.g. `**Table 1.1.**` or `### Table 2.1`)
+        m_tbl_decl = re.match(r"^(?:#{1,4}\s+|\*{1,2})Table\s+(\d+\.\d+)\b", s)
+        if m_tbl_decl:
+            declared_tables.add(m_tbl_decl.group(1))
+
+        if s.startswith("!["):
+            m_img = re.match(r"^!\[(.*)\]\(([^)\s]+)\)\s*$", s)
+            if not m_img:
+                warnings.append(
+                    {
+                        "kind": "malformed_image",
+                        "line": lineno,
+                        "message": f"Malformed Markdown image syntax on line {lineno}: {s[:80]}",
+                    }
+                )
+            else:
+                cap, rel = m_img.group(1).strip(), m_img.group(2).strip()
+                m_fnum = re.match(r"^Figure\s+(\d+)\b", cap, re.IGNORECASE)
+                if m_fnum:
+                    fig_nums.append((lineno, int(m_fnum.group(1))))
+                if base is not None:
+                    img_p = (base / rel).resolve()
+                    if not img_p.is_file():
+                        warnings.append(
+                            {
+                                "kind": "missing_image_file",
+                                "line": lineno,
+                                "message": f"Referenced figure file not found: '{rel}' (line {lineno}).",
+                            }
+                        )
+
+    # Check sequential Figure 1..K numbering
+    if fig_nums:
+        expected = list(range(1, len(fig_nums) + 1))
+        actual = [n for _, n in fig_nums]
+        if actual != expected:
+            warnings.append(
+                {
+                    "kind": "nonsequential_figures",
+                    "line": fig_nums[0][0],
+                    "message": f"Figure numbering is {actual}, expected sequential {expected}.",
+                }
+            )
+
+    # Cross-reference checks (only when matching heading types exist in the document)
+    if declared_chapters:
+        for lineno, raw in enumerate(lines, start=1):
+            for m in re.finditer(r"\bChapter\s+(\d+)\b", raw):
+                cnum = int(m.group(1))
+                if cnum not in declared_chapters:
+                    warnings.append(
+                        {
+                            "kind": "dangling_chapter_ref",
+                            "line": lineno,
+                            "message": f"Reference to 'Chapter {cnum}' on line {lineno}, but declared chapters are {sorted(declared_chapters)}.",
+                        }
+                    )
+
+    if declared_appendices:
+        for lineno, raw in enumerate(lines, start=1):
+            for m in re.finditer(r"\bAppendix\s+([A-Z])\b", raw):
+                altr = m.group(1)
+                if altr not in declared_appendices:
+                    warnings.append(
+                        {
+                            "kind": "dangling_appendix_ref",
+                            "line": lineno,
+                            "message": f"Reference to 'Appendix {altr}' on line {lineno}, but declared appendices are {sorted(declared_appendices)}.",
+                        }
+                    )
+
+    # Check referenced `Table X.Y` have matching declared captions (only when tables exist)
+    referenced_tables: dict[str, int] = {}
+    for lineno, raw in enumerate(lines, start=1):
+        if re.match(r"^\s*(?:#{1,4}\s+|\*{1,2})Table\s+(\d+\.\d+)\b", raw):
+            continue
+        for m in re.finditer(r"\bTable\s+(\d+\.\d+)\b", raw):
+            tid = m.group(1)
+            referenced_tables.setdefault(tid, lineno)
+    for tid, lineno in sorted(referenced_tables.items()):
+        if tid not in declared_tables:
+            warnings.append(
+                {
+                    "kind": "missing_table_caption",
+                    "line": lineno,
+                    "message": f"Prose references 'Table {tid}' (line {lineno}) without a matching bold/heading caption '**Table {tid}. ...**'.",
+                }
+            )
+
+    return warnings

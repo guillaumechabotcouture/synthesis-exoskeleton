@@ -2322,4 +2322,105 @@ def test_question_hierarchy_outline_orphans_cycles_quarantine_and_cold_reader(tm
     assert "Technical Supplement" in cr_prompt
 
 
+def test_docx_nested_brackets_and_inline_code_inside_italics(tmp_path: Path) -> None:
+    """Regression test: image captions with `[S20]` embed cleanly, and `*... `model/*.py` ...*` / `**bold *ital***` never leak `*` or `` ` ``."""
+    import base64
+    from docx import Document
+    from exoskeleton.publish import compile_docx
+
+    # Tiny valid 1x1 PNG
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    )
+    fig_dir = tmp_path / "figures"
+    fig_dir.mkdir()
+    (fig_dir / "fig_test.png").write_bytes(png_bytes)
+
+    md_path = tmp_path / "brief.md"
+    md_path.write_text(
+        "\n".join(
+            [
+                "# Synthetic Brief",
+                "",
+                "Intro with **bold and *nested italic* text** plus *italic note with `2*` and `model/*.py` inside*.",
+                "",
+                "![Figure 1. Caption containing nested brackets `[S20]` and [1] cleanly.](figures/fig_test.png)",
+                "",
+                "**Table 1.1. Summary Comparison**",
+                "",
+                "| Col A | Col B |",
+                "| --- | --- |",
+                "| Row 1 | Value with `x*y` |",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    docx_path = tmp_path / "brief.docx"
+    compile_docx(md_path, docx_path)
+
+    doc = Document(str(docx_path))
+    full_text = "\n".join(p.text for p in doc.paragraphs)
+    assert "![Figure 1." not in full_text, "Image with nested brackets failed to embed!"
+    assert len(doc.inline_shapes) == 1, f"Expected 1 embedded figure, got {len(doc.inline_shapes)}"
+    assert "model/*.py" in full_text
+    assert "2*" in full_text
+    assert "`" not in full_text
+    assert "bold and nested italic text" in full_text
+    # Ensure table caption paragraph kept with next table
+    tbl_cap_paras = [p for p in doc.paragraphs if "Table 1.1." in p.text]
+    assert tbl_cap_paras and tbl_cap_paras[0].paragraph_format.keep_with_next is True
+
+
+def test_audit_document_structure_catches_duplicates_and_dangling_refs(tmp_path: Path) -> None:
+    """Deterministic structural audit flags duplicate headings, non-sequential figures, missing images, and dangling refs."""
+    from exoskeleton.audit import audit_document_structure
+
+    bad_md = "\n".join(
+        [
+            "# Title",
+            "## Chapter 1. First",
+            "See Chapter 9, Appendix Z, and Table 1.1.",
+            "![Figure 2. Out of order](figures/missing.png)",
+            "## Appendix A. First App",
+            "## Appendix A. First App",
+        ]
+    )
+    warns = audit_document_structure(bad_md, base_dir=tmp_path)
+    kinds = {w["kind"] for w in warns}
+    assert "duplicate_heading" in kinds
+    assert "nonsequential_figures" in kinds
+    assert "missing_image_file" in kinds
+    assert "dangling_chapter_ref" in kinds
+    assert "dangling_appendix_ref" in kinds
+    assert "missing_table_caption" in kinds
+
+    good_md = "\n".join(
+        [
+            "# Title",
+            "## Chapter 1. First",
+            "### Results",
+            "See Chapter 1, Chapter 2, Appendix A, and Table 1.1.",
+            "**Table 1.1. Clean Table**",
+            "| A | B |",
+            "| - | - |",
+            "| 1 | 2 |",
+            "![Figure 1. Clean](figures/ok.png)",
+            "## Chapter 2. Second",
+            "### Results",
+            "Repeated H3 scaffold across distinct chapters is valid.",
+            "## Appendix A. First App",
+        ]
+    )
+    (tmp_path / "figures").mkdir()
+    (tmp_path / "figures/ok.png").write_bytes(b"png")
+    assert audit_document_structure(good_md, base_dir=tmp_path) == []
+
+    # Duplicated H3 inside the SAME chapter MUST still trigger duplicate_heading
+    dup_h3 = good_md + "\n### Same-Chapter Sub\n### Same-Chapter Sub\n"
+    dup_warns = audit_document_structure(dup_h3, base_dir=tmp_path)
+    assert len(dup_warns) == 1 and dup_warns[0]["kind"] == "duplicate_heading"
+
+
+
 

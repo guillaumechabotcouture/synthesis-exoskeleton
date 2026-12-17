@@ -34,6 +34,7 @@ from typing import Any, Sequence
 import yaml
 
 from exoskeleton.audit import (
+    audit_document_structure,
     audit_quarantine_compliance,
     is_claim_quarantined,
     is_study_quarantined,
@@ -1474,9 +1475,6 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
     dark = RGBColor(0x1F, 0x29, 0x33)
     link_blue = RGBColor(0x1A, 0x56, 0x99)
 
-    # Match [label](url), **bold**, *italic*, `code`
-    inline_re = re.compile(r"(\[[^\]]+\]\([^)]+\)|\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)")
-
     def _shade_cell(cell, fill_hex: str) -> None:
         cell._tc.get_or_add_tcPr().append(parse_xml(f'<w:shd {nsdecls("w")} w:fill="{fill_hex}"/>'))
 
@@ -1554,53 +1552,144 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
         hl.append(run_el)
         p._p.append(hl)
 
-    def _add_runs(p, text: str, base_pt: float = 9.8, color=dark, bold_default: bool = False) -> None:
+    # Tokenize inline code (`...`) FIRST so `*` inside `2*` or `model/*.py` never breaks italics.
+    def _find_closing_marker(s: str, start: int, marker: str) -> int:
+        """Find closing `marker` (`**` or `*`) outside backtick code spans."""
+        pos = start
+        n = len(s)
+        mlen = len(marker)
+        while pos < n:
+            if s[pos] == "`":
+                end_code = s.find("`", pos + 1)
+                if end_code == -1:
+                    return -1
+                pos = end_code + 1
+                continue
+            if marker == "*" and s[pos : pos + 2] == "**":
+                # Skip double-star when hunting single-star italic closer
+                pos += 2
+                continue
+            if s[pos : pos + mlen] == marker:
+                if marker == "*" and pos > start and s[pos - 1] == "*":
+                    pos += 1
+                    continue
+                return pos
+            pos += 1
+        return -1
+
+    def _emit_text_run(
+        p,
+        txt: str,
+        base_pt: float,
+        color,
+        *,
+        bold: bool,
+        italic: bool,
+        is_code: bool = False,
+    ) -> None:
+        if not txt:
+            return
+        r = p.add_run(txt)
+        r.bold = bold
+        r.italic = italic
+        if is_code:
+            r.font.name = "Menlo"
+            r.font.size = Pt(max(7.8, base_pt - 0.9))
+            r.font.color.rgb = slate if color == dark else color
+        else:
+            r.font.name = "Calibri"
+            r.font.size = Pt(base_pt)
+            r.font.color.rgb = color
+
+    def _add_inline_segment(
+        p,
+        seg: str,
+        base_pt: float,
+        color,
+        *,
+        bold: bool,
+        italic: bool,
+    ) -> None:
+        pos = 0
+        n = len(seg)
+        buf: list[str] = []
+
+        def _flush() -> None:
+            if buf:
+                _emit_text_run(p, "".join(buf), base_pt, color, bold=bold, italic=italic)
+                buf.clear()
+
+        while pos < n:
+            ch = seg[pos]
+            # 1. Inline code (`...`) takes highest precedence
+            if ch == "`":
+                end_code = seg.find("`", pos + 1)
+                if end_code != -1:
+                    _flush()
+                    _emit_text_run(
+                        p,
+                        seg[pos + 1 : end_code],
+                        base_pt,
+                        color,
+                        bold=bold,
+                        italic=italic,
+                        is_code=True,
+                    )
+                    pos = end_code + 1
+                    continue
+            # 2. Markdown link [label](url)
+            if ch == "[":
+                m_lnk = re.match(r"\[([^\]]+)\]\(([^)\s]+)\)", seg[pos:])
+                if m_lnk:
+                    _flush()
+                    lbl, href = m_lnk.group(1), m_lnk.group(2).strip()
+                    if href.startswith(("http://", "https://")):
+                        _add_hyperlink(p, lbl, href, base_pt)
+                    else:
+                        _emit_text_run(p, lbl, base_pt, link_blue, bold=True, italic=italic)
+                    pos += m_lnk.end()
+                    continue
+            # 3. Bold (**...**) — supports nested *italic* and `code` inside
+            if seg[pos : pos + 2] == "**":
+                end_b = _find_closing_marker(seg, pos + 2, "**")
+                if end_b != -1 and end_b > pos + 2:
+                    _flush()
+                    _add_inline_segment(
+                        p, seg[pos + 2 : end_b], base_pt, color, bold=True, italic=italic
+                    )
+                    pos = end_b + 2
+                    continue
+            # 4. Italic (*...*) — skips `*` inside `code` spans and supports nested **bold**
+            if ch == "*" and seg[pos : pos + 2] != "**":
+                # Avoid treating arithmetic like "2* " or " * " as italic opener when preceded by alnum
+                prev_alnum = pos > 0 and seg[pos - 1].isalnum()
+                next_space = pos + 1 >= n or seg[pos + 1].isspace()
+                if not prev_alnum and not next_space:
+                    end_i = _find_closing_marker(seg, pos + 1, "*")
+                    if end_i != -1 and end_i > pos + 1 and not seg[end_i - 1].isspace():
+                        _flush()
+                        _add_inline_segment(
+                            p, seg[pos + 1 : end_i], base_pt, color, bold=bold, italic=True
+                        )
+                        pos = end_i + 1
+                        continue
+            buf.append(ch)
+            pos += 1
+        _flush()
+
+    def _add_runs(
+        p,
+        text: str,
+        base_pt: float = 9.8,
+        color=dark,
+        bold_default: bool = False,
+        italic_default: bool = False,
+    ) -> None:
         segments = re.split(r"<br\s*/?>", text, flags=re.IGNORECASE)
         for seg_idx, seg in enumerate(segments):
             if seg_idx > 0:
                 p.add_run().add_break()
-            for part in inline_re.split(seg):
-                if not part:
-                    continue
-                if part.startswith("[") and "](" in part and part.endswith(")"):
-                    sep_idx = part.index("](")
-                    lbl = part[1:sep_idx]
-                    href = part[sep_idx + 2 : -1].strip()
-                    if href.startswith(("http://", "https://")):
-                        _add_hyperlink(p, lbl, href, base_pt)
-                    else:
-                        r = p.add_run(lbl)
-                        r.bold, r.font.name, r.font.size, r.font.color.rgb = (
-                            True,
-                            "Calibri",
-                            Pt(base_pt),
-                            link_blue,
-                        )
-                    continue
-                if part.startswith("`") and part.endswith("`"):
-                    r = p.add_run(part[1:-1])
-                    r.font.name, r.font.size, r.font.color.rgb = "Menlo", Pt(max(7.8, base_pt - 1.0)), slate
-                    r.bold = bold_default
-                    continue
-                bold = part.startswith("**") and part.endswith("**")
-                ital = (not bold) and part.startswith("*") and part.endswith("*")
-                inner = part[2:-2] if bold else (part[1:-1] if ital else part)
-                # Recursively strip nested backticks inside bold/italic spans cleanly
-                if (bold or ital) and "`" in inner:
-                    for sub in re.split(r"(`[^`]+`)", inner):
-                        if not sub:
-                            continue
-                        r = p.add_run(sub[1:-1] if (sub.startswith("`") and sub.endswith("`")) else sub)
-                        r.bold = bold or bold_default
-                        r.italic = ital
-                        r.font.name = "Menlo" if (sub.startswith("`") and sub.endswith("`")) else "Calibri"
-                        r.font.size = Pt(max(7.8, base_pt - 0.8) if sub.startswith("`") else base_pt)
-                        r.font.color.rgb = color
-                    continue
-                r = p.add_run(inner)
-                r.bold = bold or bold_default
-                r.italic = ital
-                r.font.name, r.font.size, r.font.color.rgb = "Calibri", Pt(base_pt), color
+            _add_inline_segment(p, seg, base_pt, color, bold=bold_default, italic=italic_default)
 
     def _para(doc, sb: float, sa: float, *, style: str | None = None, align=None, line_sp: float = 1.12):
         p = doc.add_paragraph(style=style) if style else doc.add_paragraph()
@@ -1719,7 +1808,7 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
             i += 1
             continue
 
-        m_img = re.match(r"^!\[([^\]]*)\]\(([^)]+)\)", s)
+        m_img = re.match(r"^!\[(.*)\]\(([^)\s]+)\)\s*$", s)
         if m_img:
             cap, rel = m_img.group(1).strip(), m_img.group(2).strip()
             img_p = (base_dir / rel).resolve()
@@ -1729,8 +1818,7 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
                 p_img.add_run().add_picture(str(img_p), width=Inches(6.75))
                 if cap:
                     p_cap = _para(doc, 0, 7, align=WD_ALIGN_PARAGRAPH.CENTER, line_sp=1.08)
-                    r = p_cap.add_run(cap)
-                    r.italic, r.font.name, r.font.size, r.font.color.rgb = True, "Calibri", Pt(8.5), muted
+                    _add_runs(p_cap, cap, base_pt=8.5, color=muted, italic_default=True)
             i += 1
             continue
 
@@ -1825,7 +1913,14 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
                 break
             para_lines.append(nxt)
             i += 1
-        _add_runs(_para(doc, 2, 4, line_sp=1.12), " ".join(para_lines), base_pt=9.8, color=dark)
+        p_body = _para(doc, 2, 4, line_sp=1.12)
+        # Keep short table-title/lead-in paragraphs attached to the Markdown table directly below them
+        j = i
+        while j < len(lines) and not lines[j].strip():
+            j += 1
+        if j < len(lines) and lines[j].strip().startswith("|") and len(para_lines) <= 2:
+            p_body.paragraph_format.keep_with_next = True
+        _add_runs(p_body, " ".join(para_lines), base_pt=9.8, color=dark)
 
     docx_path.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(docx_path))
@@ -2133,6 +2228,7 @@ def publish_release(
         re.search(r"^#{1,3}\s+.*\b(References|Sources|Bibliography)\b", brief_md, re.MULTILINE | re.IGNORECASE)
     )
 
+    structure_warnings = audit_document_structure(brief_md, base_dir=dest)
     review_provenance = summarize_review_provenance(ledger)
 
     return {
@@ -2149,5 +2245,6 @@ def publish_release(
         "zip": str(zip_path) if zip_path else None,
         "undefined_acronyms": undefined_acronyms,
         "quarantine_warnings": quarantine_warnings,
+        "structure_warnings": structure_warnings,
         "review_provenance": review_provenance,
     }
