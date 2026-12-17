@@ -23,6 +23,7 @@ TIER_COLORS = {
     "directional_conditional": "#2166ac",
     "evidence_limited": "#e08214",
     "exploratory_withheld": "#999999",
+    "do_not_fund": "#b2182b",
     "retracted": "#b2182b",
 }
 
@@ -31,6 +32,7 @@ TIER_LABELS = {
     "directional_conditional": "Directional / Conditional",
     "evidence_limited": "Evidence-Limited",
     "exploratory_withheld": "Exploratory / Withheld",
+    "do_not_fund": "Do Not Fund / Reject",
     "retracted": "Retracted",
 }
 
