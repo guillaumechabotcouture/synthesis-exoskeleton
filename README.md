@@ -107,8 +107,13 @@ exo bundle /path/to/ledger /path/to/releases/Inspectable_Bundle_v2 \
   --studies-audit /path/to/derived/studies_audit.json \
   --version-label v2
 
-# Emit a non-caging fresh-context review prompt for one of the 3 primed lenses
-exo review --lens physics_say_do --bundle /path/to/releases/Inspectable_Bundle_v2 --print-prompt
+# Emit all 4 Phase-1 orthogonal review lens prompts (and Phase-2 editorial_polish)
+exo review --lens all --bundle /path/to/releases/Inspectable_Bundle_v2 --prompt-out /path/to/prompts
+exo review --lens editorial_polish --bundle /path/to/releases/Inspectable_Bundle_v2 --prompt-out /path/to/prompts/editorial_polish.md
+
+# Or copy examples/Makefile into your workspace for one-command from-scratch rebuilds:
+#   make release         # audit -> validate -> charts -> publish (--strict-quarantine --docx) -> bundle (.zip)
+#   make review-prompts  # all 4 Phase-1 orthogonal lenses + Phase-2 editorial_polish
 
 # 8. Snapshot & diff releases deterministically
 exoskeleton validate /path/to/ledger --studies-audit /path/to/derived/studies_audit.json --snapshot-out /path/to/snapshots/v2.json
@@ -123,6 +128,8 @@ exoskeleton diff /path/to/snapshots/v1.json /path/to/snapshots/v2.json
 synthesis-exoskeleton/
 ├── README.md
 ├── pyproject.toml
+├── examples/
+│   └── Makefile                # Domain-agnostic from-scratch rebuild DAG (`make release`, `make review-prompts`)
 ├── docs/
 │   ├── ARCHITECTURE.md         # Core design, dataflow & anti-failure-funnel guardrails
 │   ├── ITERATIVE_LOOP.md       # Hybrid C+D investigative loop & benchmark rationale
