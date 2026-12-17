@@ -1306,9 +1306,34 @@ def test_build_inspectable_bundle_hygiene_repro_provenance_and_cli(tmp_path: Pat
 
 
 def test_primed_review_lenses_and_plan_physics_human_signals(tmp_path: Path) -> None:
-    """All 3 non-caging primed review lenses build clean prompts and plan.py surfaces physics + human signals."""
-    expected_lenses = {"physics_say_do", "executive_quarantine", "cross_study_logic"}
+    """All 4 orthogonal non-caging primed review lenses build clean prompts and plan.py surfaces physics + human signals."""
+    from exoskeleton.review import (
+        ORTHOGONAL_REVIEW_LENSES,
+        build_orthogonal_critic_specs,
+        build_orthogonal_review_prompts,
+    )
+
+    expected_lenses = {"physics_say_do", "executive_quarantine", "cross_study_logic", "claim_skeptic"}
     assert set(PRIMED_REVIEW_LENSES.keys()) == expected_lenses
+    assert set(ORTHOGONAL_REVIEW_LENSES) == expected_lenses
+
+    # Orthogonal suite builds 4 distinct truth-surface specs and auto-enables web ONLY for claim_skeptic
+    suite_specs = build_orthogonal_critic_specs("codex", model="gpt-5", bundle_path="/tmp/b")
+    assert [s.role for s in suite_specs] == list(ORTHOGONAL_REVIEW_LENSES)
+    web_roles = {s.role for s in suite_specs if s.allow_web}
+    assert web_roles == {"claim_skeptic"}
+    offline_specs = build_orthogonal_critic_specs("codex", allow_web_for_external=False)
+    assert all(not s.allow_web for s in offline_specs)
+
+    suite_prompts = build_orthogonal_review_prompts(draft_text="Synthetic draft.", bundle_path="/tmp/b")
+    assert set(suite_prompts.keys()) == expected_lenses
+    assert "universal negatives" in suite_prompts["claim_skeptic"].lower()
+
+    # CLI `--lens all --prompt-out <dir>` writes all 4 orthogonal prompt files
+    out_dir = tmp_path / "all_prompts"
+    assert cli_main(["review", "--lens", "all", "--prompt-out", str(out_dir)]) == 0
+    for lens in ORTHOGONAL_REVIEW_LENSES:
+        assert (out_dir / f"{lens}.md").is_file()
 
     for lens in sorted(expected_lenses):
         p_open = build_primed_review_prompt(

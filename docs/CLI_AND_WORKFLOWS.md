@@ -96,7 +96,8 @@ Runs independent fresh-context multi-LLM critics in parallel isolated temporary 
 ```bash
 exoskeleton review [<draft.md>] \
   [--context <file1> <file2> ...] \
-  [--lens physics_say_do|executive_quarantine|cross_study_logic] \
+  [--lens physics_say_do|cross_study_logic|executive_quarantine|claim_skeptic|all] \
+  [--orthogonal-suite <provider[:model]>] [--offline] \
   [--bundle <inspectable_bundle_dir>] \
   [--print-prompt] [--prompt-out <prompt.md>] \
   [--critics <provider:role[:model]> ...] \
@@ -114,10 +115,11 @@ Built-in critic roles (`ROLE_PROMPTS` in `review.py`):
 - `contrarian` — structural/mechanistic contrarian testing transportability and internal contradictions.
 - `literature_scout` — pair with `--web-critics` to cross-check recent trials/surveillance with live web search (`--tools=WebSearch,WebFetch` on Claude, `--search` on Codex) and verbatim URLs/DOIs/PMIDs.
 
-Non-caging primed review lenses (`PRIMED_REVIEW_LENSES` in `review.py`, usable with `--lens` or as critic roles):
-- `physics_say_do` — execution-capable physics, numerics & say–do auditor (burn-in/`dt` stationarity, prior–posterior shifts & fixed constants, design-memo vs. engine-code conformance, attribution vs. observation-layer misses, plus open-ended red-flag hunting).
-- `executive_quarantine` — skeptical executive reader & quarantine auditor (plain-language clarity, honest `human` vs. `ai_agent` labels, clickable provenance, zero leakage of withheld/blocked ICERs into policy headlines).
-- `cross_study_logic` — cross-study synthesis, physics-comparison & gap critic (sibling-study anomalies/contradictions, separating *in-silico modelable* next experiments from *empirical field-data gaps*, and missed high-value insights/figures).
+Non-caging orthogonal primed review lenses (`PRIMED_REVIEW_LENSES` / `ORTHOGONAL_REVIEW_LENSES` in `review.py`, covering 4 orthogonal truth surfaces via `--lens <name|all>` or `--orthogonal-suite <provider[:model]>`):
+- `physics_say_do` *(code & physics)* — execution-capable physics, numerics & say–do auditor (burn-in/`dt` stationarity, prior–posterior shifts & fixed constants, design-memo vs. engine-code conformance, attribution vs. observation-layer misses, plus open-ended red-flag hunting).
+- `cross_study_logic` *(cross-study coherence)* — cross-study synthesis, physics-comparison & gap critic (sibling-study anomalies/contradictions, separating *in-silico modelable* next experiments from *empirical field-data gaps*, and missed high-value insights/figures).
+- `executive_quarantine` *(clarity & quarantine)* — skeptical executive reader & quarantine auditor (plain-language clarity, honest `human` vs. `ai_agent` labels, clickable provenance, zero leakage of withheld/blocked ICERs into policy headlines).
+- `claim_skeptic` *(external facts & headline claims; web-enabled by default in `--orthogonal-suite`)* — adversarial base-rate & external fact-checker targeting page-1 / carried-forward preamble claims, universal negatives (`0 of N`, `first`, `never`) verified programmatically rather than via top-`k` RAG, live external prior-art/DOI/surveillance checks, and headline-to-receipt arithmetic/unit verification.
 
 ### `exoskeleton bundle` (`exo bundle`)
 Packages a self-contained, runnable, fail-closed hygiene-audited evidence bundle (`MANIFEST.json`, `AI_README.md` with honest human vs. AI provenance counts, `REPRODUCE.md`, `synthesis/`, and `studies/<study_id>/` including pure model code, outputs, audit JSONs, and safe non-sealed training data from `data_collected/` or `data/`). Strictly excludes secrets, sealed holdouts/redacted paths (`holdouts.csv`, `*rct_holdout*`, `raw_archives`, `local_redacted`, `withhold*`), caches (`__pycache__`, `.git`, `.pyc`, `.npz`, `.pkl`), oversized files (`> --max-data-file-mb`, default 15 MB), and sanitizes absolute local home paths.

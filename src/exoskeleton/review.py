@@ -72,10 +72,12 @@ ROLE_PROMPTS: dict[str, str] = {
     ),
 }
 
-PRIMED_REVIEW_LENSES: dict[str, dict[str, str]] = {
+PRIMED_REVIEW_LENSES: dict[str, dict[str, Any]] = {
     "physics_say_do": {
         "title": "Execution-Capable Physics, Numerics & Say-Do Auditor",
+        "truth_surface": "code_and_physics",
         "default_mode": "execution_capable",
+        "default_allow_web": False,
         "summary": (
             "Audits model physics, numerical stationarity, prior-posterior shifts, fixed constants, "
             "design-memo vs. engine-code conformance, and attribution vs. observation-layer misses."
@@ -100,7 +102,9 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, str]] = {
     },
     "executive_quarantine": {
         "title": "Skeptical Executive Reader & Quarantine Auditor",
+        "truth_surface": "clarity_and_quarantine",
         "default_mode": "closed_context",
+        "default_allow_web": False,
         "summary": (
             "Audits plain-language executive clarity, contextualized prose, honest human vs. AI provenance "
             "labels, clickable traceability, and strict quarantine of failed-validation/withheld magnitudes."
@@ -124,7 +128,9 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, str]] = {
     },
     "cross_study_logic": {
         "title": "Cross-Study Synthesis, Physics-Comparison & Gap Critic",
+        "truth_surface": "cross_study_coherence",
         "default_mode": "inspectable_bundle",
+        "default_allow_web": False,
         "summary": (
             "Hunts for cross-study contradictions and single-study physics anomalies revealed by sibling "
             "comparisons, separates in-silico modelable work from field-data gaps, and proposes missed insights."
@@ -145,7 +151,44 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, str]] = {
             "questions or anchoring too narrowly on one intervention framing."
         ),
     },
+    "claim_skeptic": {
+        "title": "Adversarial Claim Skeptic (Base-Rate, Universal-Negative & External Fact-Checker)",
+        "truth_surface": "external_facts_and_headline_claims",
+        "default_mode": "execution_and_web",
+        "default_allow_web": True,
+        "summary": (
+            "Adversarially attacks the most striking, front-page, carried-forward, and base-rate-improbable "
+            "claims — especially universal negatives (0 of N, first, never) — against raw source DBs/CSVs and live web literature."
+        ),
+        "priming_guidance": (
+            "Act as a ruthless, skeptical scientific fact-checker and base-rate auditor. "
+            "Treat the leads below as high-leverage starting points — NOT a rigid checklist — and prioritize "
+            "claims by (front-page visibility x surprisal):\n"
+            "1. Page-1 & carried-forward preamble first: audit the title, executive summary, decision tables, "
+            "and background statistics that survived across draft iterations untouched. Refuse to trust internal "
+            "citation badges (`[1]`, `[32]`) at face value — treat every striking claim as an untrusted hypothesis to break.\n"
+            "2. Attack universal negatives & extreme statistics: target every `0 of N`, `100%`, `only`, `first`, "
+            "`never`, `all`, and dramatic ratio (`>3x`). NEVER accept top-k RAG retrieval or a secondary narrative "
+            "summary as proof of a universal negative — verify census/count claims via exhaustive programmatic scans "
+            "of the raw database/CSV when available.\n"
+            "3. Verify external reality & corpus boundaries via live literature/data search: check cited trials, "
+            "surveillance counts, unit prices, authors/DOIs, and recent counter-evidence against primary sources; "
+            "explicitly ask whether a striking 'literature gap' is merely an artifact of corpus scope.\n"
+            "4. Check headline-to-receipt arithmetic & units: recompute ratios, sums, and unit conventions "
+            "(relative % vs. percentage points, annual vs. cumulative, cash vs. economic cost, public vs. total) "
+            "directly against raw study outputs and cross-check executive headlines against body chapters & appendices.\n"
+            "5. Open-ended skepticism: surface any factual error, silent drift, misnumbered reference, or "
+            "overstated novelty claim you uncover, even outside items 1-4."
+        ),
+    },
 }
+
+ORTHOGONAL_REVIEW_LENSES: tuple[str, ...] = (
+    "physics_say_do",
+    "cross_study_logic",
+    "executive_quarantine",
+    "claim_skeptic",
+)
 
 _VALID_QUESTION_KINDS = {"gap", "question", "untested_mechanism", "data_need"}
 _VALID_RESOLVABILITY = {"existing_data_lookup", "in_silico_experiment", "empirical_measurement"}
@@ -237,6 +280,70 @@ def build_primed_review_prompt(
         sections += ["", "=== DRAFT TO REVIEW ===", draft_text.strip()]
 
     return "\n".join(sections).strip() + "\n"
+
+
+def build_orthogonal_review_prompts(
+    *,
+    draft_text: str = "",
+    context_text: str = "",
+    bundle_path: Path | str | None = None,
+    extra_instructions: str = "",
+    structured_json: bool = False,
+    lenses: Sequence[str] = ORTHOGONAL_REVIEW_LENSES,
+) -> dict[str, str]:
+    """Build prompts across all orthogonal truth-surface lenses for systematic multi-angle review."""
+    return {
+        lens: build_primed_review_prompt(
+            lens,
+            draft_text=draft_text,
+            context_text=context_text,
+            bundle_path=bundle_path,
+            extra_instructions=extra_instructions,
+            structured_json=structured_json,
+        )
+        for lens in lenses
+    }
+
+
+def build_orthogonal_critic_specs(
+    provider: str,
+    *,
+    model: str | None = None,
+    bundle_path: Path | str | None = None,
+    allow_web_for_external: bool = True,
+    allow_web_all: bool = False,
+    timeout_s: int = 360,
+    lenses: Sequence[str] = ORTHOGONAL_REVIEW_LENSES,
+) -> list[CriticSpec]:
+    """Create one fresh-context CriticSpec per orthogonal truth-surface lens.
+
+    By default, enables live web search automatically for lenses marked `default_allow_web=True`
+    (currently `claim_skeptic`) while keeping internal code/quarantine/cross-study lenses focused
+    on workspace artifacts unless `allow_web_all=True`.
+    """
+    specs: list[CriticSpec] = []
+    for lens in lenses:
+        key = str(lens or "").strip().lower()
+        if key not in PRIMED_REVIEW_LENSES:
+            valid = ", ".join(sorted(PRIMED_REVIEW_LENSES))
+            raise ValueError(f"Unknown primed review lens '{lens}'. Choose from: {valid}")
+        spec = PRIMED_REVIEW_LENSES[key]
+        instr = str(spec["priming_guidance"])
+        if bundle_path is not None:
+            instr = f"{instr}\nInspectable bundle path: {bundle_path}"
+        lens_web = bool(allow_web_all or (allow_web_for_external and spec.get("default_allow_web", False)))
+        specs.append(
+            CriticSpec(
+                name=f"{provider}-{key}",
+                provider=provider,
+                role=key,
+                model=model,
+                instructions=instr,
+                allow_web=lens_web,
+                timeout_s=timeout_s,
+            )
+        )
+    return specs
 
 
 def build_critic_prompt(

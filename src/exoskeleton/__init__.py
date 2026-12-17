@@ -47,10 +47,13 @@ from exoskeleton.plan import (
 from exoskeleton.publish import build_release_zip, compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, chunk_text, make_openai_embed_fn, normalize_ligatures
 from exoskeleton.review import (
+    ORTHOGONAL_REVIEW_LENSES,
     PRIMED_REVIEW_LENSES,
     CriticResult,
     CriticSpec,
     build_critic_prompt,
+    build_orthogonal_critic_specs,
+    build_orthogonal_review_prompts,
     build_primed_review_prompt,
     extract_findings,
     extract_overall_reflection,
@@ -68,6 +71,7 @@ __all__ = [
     "HybridRAG",
     "IterateConfig",
     "IterateResult",
+    "ORTHOGONAL_REVIEW_LENSES",
     "PRIMED_REVIEW_LENSES",
     "PlanConfig",
     "PlanResult",
@@ -81,6 +85,8 @@ __all__ = [
     "audit_study_dir",
     "build_critic_prompt",
     "build_inspectable_bundle",
+    "build_orthogonal_critic_specs",
+    "build_orthogonal_review_prompts",
     "build_plan_cli_command",
     "build_primed_review_prompt",
     "build_release_zip",

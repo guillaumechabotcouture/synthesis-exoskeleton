@@ -17,8 +17,11 @@ from exoskeleton.plan import PlanConfig, run_epistemic_plan
 from exoskeleton.publish import compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, make_openai_embed_fn
 from exoskeleton.review import (
+    ORTHOGONAL_REVIEW_LENSES,
     PRIMED_REVIEW_LENSES,
     CriticSpec,
+    build_orthogonal_critic_specs,
+    build_orthogonal_review_prompts,
     build_primed_review_prompt,
     format_review_digest,
     merge_critiques_yaml,
@@ -101,9 +104,21 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--context", nargs="*", default=[], help="Optional grounded context files.")
     p_rev.add_argument(
         "--lens",
-        choices=sorted(PRIMED_REVIEW_LENSES.keys()),
-        help="Optional non-caging primed review lens (physics_say_do | executive_quarantine | cross_study_logic).",
+        choices=[*sorted(PRIMED_REVIEW_LENSES.keys()), "all"],
+        help=(
+            "Optional non-caging primed review lens "
+            "(physics_say_do | cross_study_logic | executive_quarantine | claim_skeptic | all)."
+        ),
     )
+    p_rev.add_argument(
+        "--orthogonal-suite",
+        metavar="PROVIDER[:MODEL]",
+        help=(
+            "Run all 4 orthogonal truth-surface lenses in parallel via one provider "
+            "(auto-enables live web search for claim_skeptic unless --offline)."
+        ),
+    )
+    p_rev.add_argument("--offline", action="store_true", help="Disable live web search in --orthogonal-suite.")
     p_rev.add_argument("--bundle", help="Optional inspectable bundle directory path referenced by --lens.")
     p_rev.add_argument("--print-prompt", action="store_true", help="Emit the primed review prompt without invoking a model.")
     p_rev.add_argument("--prompt-out", help="Optional path to write the generated --lens prompt.")
@@ -272,6 +287,26 @@ def main(argv: list[str] | None = None) -> int:
         if args.print_prompt or args.prompt_out:
             if not args.lens:
                 parser.error("--print-prompt / --prompt-out requires --lens")
+            if args.lens == "all":
+                prompts = build_orthogonal_review_prompts(
+                    draft_text=draft_text,
+                    context_text=context_text,
+                    bundle_path=args.bundle,
+                )
+                combined = "\n\n---\n\n".join(prompts[k] for k in ORTHOGONAL_REVIEW_LENSES)
+                if args.prompt_out:
+                    out_p = Path(args.prompt_out)
+                    if out_p.suffix:
+                        _write_text_creating_parents(out_p, combined)
+                        print(f"[exoskeleton review] Wrote 4 orthogonal lens prompts to {out_p}", file=sys.stderr)
+                    else:
+                        out_p.mkdir(parents=True, exist_ok=True)
+                        for k in ORTHOGONAL_REVIEW_LENSES:
+                            _write_text_creating_parents(out_p / f"{k}.md", prompts[k])
+                        print(f"[exoskeleton review] Wrote 4 orthogonal lens prompts into {out_p}/", file=sys.stderr)
+                if args.print_prompt or not args.prompt_out:
+                    print(combined)
+                return 0
             prompt_txt = build_primed_review_prompt(
                 args.lens,
                 draft_text=draft_text,
@@ -287,15 +322,30 @@ def main(argv: list[str] | None = None) -> int:
 
         if not args.draft_path:
             parser.error("review requires draft_path unless --lens with --print-prompt/--prompt-out is specified")
-        if not args.critics and not args.web_critics:
-            parser.error("review requires at least one entry in --critics or --web-critics (or --lens --print-prompt)")
+        if not args.critics and not args.web_critics and not args.orthogonal_suite:
+            parser.error(
+                "review requires --orthogonal-suite or at least one entry in --critics/--web-critics "
+                "(or --lens --print-prompt)"
+            )
         if not context_text:
             context_text = "(no extra context files supplied)"
-        default_role = args.lens or "contrarian"
-        specs = _parse_critic_specs(
+        specs: list[CriticSpec] = []
+        if args.orthogonal_suite:
+            suite_parts = args.orthogonal_suite.split(":", 1)
+            suite_provider = suite_parts[0].strip()
+            suite_model = suite_parts[1].strip() if len(suite_parts) == 2 and suite_parts[1].strip() else None
+            specs += build_orthogonal_critic_specs(
+                suite_provider,
+                model=suite_model,
+                bundle_path=args.bundle,
+                allow_web_for_external=not bool(args.offline),
+                allow_web_all=bool(args.allow_web),
+            )
+        default_role = args.lens if (args.lens and args.lens != "all") else "contrarian"
+        specs += _parse_critic_specs(
             args.critics,
             allow_web=bool(args.allow_web),
-            start_idx=1,
+            start_idx=len(specs) + 1,
             default_role=default_role,
         )
         specs += _parse_critic_specs(
@@ -304,9 +354,9 @@ def main(argv: list[str] | None = None) -> int:
             start_idx=len(specs) + 1,
             default_role=default_role,
         )
-        if args.lens and args.bundle:
+        if args.lens and args.lens != "all" and args.bundle:
             lens_instr = (
-                PRIMED_REVIEW_LENSES[args.lens]["priming_guidance"]
+                str(PRIMED_REVIEW_LENSES[args.lens]["priming_guidance"])
                 + f"\nInspectable bundle path: {args.bundle}"
             )
             specs = [
