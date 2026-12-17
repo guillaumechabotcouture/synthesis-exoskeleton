@@ -1,6 +1,6 @@
 # CLI Reference, Workflows & Troubleshooting
 
-Complete command reference, end-to-end living-synthesis playbook, Python API quick reference, and operational best practices for `synthesis-exoskeleton v1.1.0`.
+Complete command reference, end-to-end living-synthesis playbook, Python API quick reference, and operational best practices for `synthesis-exoskeleton v1.2.0`.
 
 ---
 

@@ -1,6 +1,6 @@
 # Synthesis Exoskeleton
 
-A minimal, domain-agnostic Python toolkit (`v1.1.0`) for **living scientific evidence synthesis, read-only multi-LLM forensic verification, epistemic triage of *in silico* vs. real-world experiments, and executive readout publishing** — built to pair cleanly above [`modeling-agentic`](https://github.com/guillaumechabotcouture/modeling-agentic) or any multi-study computational/empirical workflow.
+A minimal, domain-agnostic Python toolkit (`v1.2.0`) for **living scientific evidence synthesis, read-only multi-LLM forensic verification, epistemic triage of *in silico* vs. real-world experiments, and executive readout publishing** — built to pair cleanly above [`modeling-agentic`](https://github.com/guillaumechabotcouture/modeling-agentic) or any multi-study computational/empirical workflow.
 
 > **No-data repository:** This repository stores **reusable code, generic documentation, and purely synthetic tests only**. Project data, ledgers, raw studies, papers, RAG indices, and generated reports live strictly outside this repo (and are blocked by `.gitignore`).
 
@@ -127,6 +127,7 @@ exoskeleton diff /path/to/snapshots/v1.json /path/to/snapshots/v2.json
 
 ```text
 synthesis-exoskeleton/
+├── LICENSE
 ├── README.md
 ├── pyproject.toml
 ├── examples/
@@ -153,5 +154,12 @@ synthesis-exoskeleton/
 │   └── cli.py                  # CLI entrypoint (`exoskeleton` / `exo`)
 └── tests/
     ├── test_exoskeleton.py     # Purely synthetic core unit & regression tests
-    └── test_iterate.py         # Purely synthetic Hybrid C+D loop & gatekeeper tests
+    ├── test_iterate.py         # Purely synthetic Hybrid C+D loop & gatekeeper tests
+    └── test_plan.py            # Purely synthetic epistemic planner & roadmap tests
 ```
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

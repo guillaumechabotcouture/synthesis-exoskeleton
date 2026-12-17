@@ -4,9 +4,10 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "synthesis-exoskeleton"
-version = "1.1.0"
+version = "1.2.0"
 description = "Minimal, living, multi-LLM scientific evidence & decision synthesis exoskeleton."
 readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = [
     "pyyaml>=6.0",
