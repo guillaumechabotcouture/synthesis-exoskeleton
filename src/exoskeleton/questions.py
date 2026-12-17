@@ -293,9 +293,13 @@ def compile_argument_outline(
     lines: list[str] = [
         f"# {title}",
         "",
-        "*(Auto-compiled pre-write blueprint from `questions.yaml` + verified ledger. Follow the "
-        "topological order below so every answer builds logically on its prerequisites. Keep "
-        "`Strong Evidence Anchors` in the Main Paper and route `Weak / Quarantined Evidence` "
+        "*(Auto-compiled pre-write blueprint from `questions.yaml` + verified ledger. Recommended "
+        "monograph layout: **Part I: Executive Summary, Dependency Map & Decision Playbook** -> "
+        "**Part II: One Self-Contained Chapter per Top-Level Question** in the topological order "
+        "below, followed by optional **Cross-Study Meta-Analysis / Evidence Timeline** and "
+        "**Research Roadmap** chapters -> **Part III: Technical Supplement & Forensic Appendices**. "
+        "Use purposeful inline comparison tables and figures to anchor each chapter's argument, "
+        "keep `Strong Evidence Anchors` in the Main Paper, and route `Weak / Quarantined Evidence` "
         "and forensic micro-receipts to Limits & Technical Supplement.)*",
         "",
         "## Pre-Write Audit Summary",
@@ -354,6 +358,9 @@ def compile_argument_outline(
             lines.append(f"- **5. Core Answer & Interpretation:** {str(q['answer_summary']).strip()}")
         if str(q.get("still_unknown") or "").strip():
             lines.append(f"- **Still Unknown / Flip Triggers:** {str(q['still_unknown']).strip()}")
+        visuals = _as_str_list(q.get("visual_elements"))
+        if visuals:
+            lines.append(f"- **Planned Visual Elements (Figures & Tables):** {'; '.join(visuals)}")
         unlocks = _as_str_list(q.get("unlocks"))
         if unlocks:
             lines.append(f"- **Unlocks Next:** {', '.join(unlocks)}")

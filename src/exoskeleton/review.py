@@ -218,8 +218,9 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, Any]] = {
             "5. Main Paper vs. Technical Supplement separation: flag dense forensic micro-receipts (solver step "
             "sizes, sweep counts, intermediate debugging numbers, burn-in diagnostics) cluttering main prose "
             "that belong cleanly in a Technical Supplement.\n"
-            "6. Logical ordering & transitions: flag anywhere a downstream section relies on a concept, constraint, "
-            "or answer not yet established earlier in the paper."
+            "6. Logical ordering, chapter structure & visual support: flag anywhere a downstream chapter relies on "
+            "an answer not yet established earlier, or where dense prose comparisons would be dramatically clearer "
+            "as a structured table, timeline, or figure."
         ),
     },
     "editorial_polish": {
@@ -251,8 +252,10 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, Any]] = {
             "4. Visually inspect rendered pages (not just raw Markdown): after rebuilding `.docx`/PDF, inspect "
             "rendered executive pages, key tables, and embedded figures for cramped cells, awkward page breaks, "
             "widowed headings, or label collisions.\n"
-            "5. Open-ended editorial elevation: strengthen scientific scaffolding (Context -> Approach -> Results "
-            "-> Analysis -> Significance), pacing, and transitions anywhere a senior reader's eye would snag."
+            "5. Open-ended editorial elevation & purposeful visuals: strengthen scientific scaffolding (Context -> "
+            "Approach -> Results -> Analysis -> Significance), one-question-per-chapter pacing (plus dedicated "
+            "executive summary, meta-analysis, or timeline chapters where helpful), and purposeful comparison "
+            "tables or figures anywhere visual structure clarifies the argument."
         ),
     },
 }
