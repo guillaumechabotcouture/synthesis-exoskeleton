@@ -248,7 +248,7 @@ def plot_interval_comparison(
                 note = it.get("annotation")
                 if note:
                     ax.text(
-                        hi * (1.14 if log_scale else 1.0) + (0.0 if log_scale else 0.0),
+                        hi * (1.14 if log_scale else 1.0),
                         i,
                         f"  {note}" if not log_scale else str(note),
                         va="center",
@@ -258,7 +258,16 @@ def plot_interval_comparison(
                         zorder=5,
                     )
 
-            sorted_thresh = sorted(thresholds, key=lambda x: x[0])
+            validated_thresh: list[tuple[float, str]] = []
+            for raw_val, tlabel in thresholds:
+                tv = float(raw_val)
+                if not math.isfinite(tv):
+                    raise ValueError(f"Non-finite threshold value for '{tlabel}': {raw_val!r}")
+                if log_scale and tv <= 0:
+                    raise ValueError(f"Log-scale threshold requires positive value for '{tlabel}': {raw_val!r}")
+                validated_thresh.append((tv, str(tlabel)))
+
+            sorted_thresh = sorted(validated_thresh, key=lambda x: x[0])
             for t_idx, (val, tlabel) in enumerate(sorted_thresh):
                 all_vals.append(val)
                 ax.axvline(val, color="#666666", linestyle="--", linewidth=1.2, alpha=0.75, zorder=1)

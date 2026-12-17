@@ -50,9 +50,9 @@ _INLINE_QUARANTINE_RE = re.compile(
 
 _EXEMPT_HEADING_RE = re.compile(
     r"(?:quarantined\s+diagnostics|do\s+not\s+cite|exploratory\s*[/&]\s*withheld|"
-    r"overturned\s*&\s*retracted|do-not-regress|appendix\s+[bce]\b|"
+    r"overturned\s*&\s*retracted|do-not-regress|"
     r"validation\s*&\s*reproducibility\s+scorecard|references\s*&\s*auditable\s+sources|"
-    r"open\s+critiques)",
+    r"open\s+critiques|logical-link\s+audits)",
     re.IGNORECASE,
 )
 
@@ -83,8 +83,8 @@ def is_claim_quarantined(
         return True
     if not studies_audit:
         return False
-    sup_facts = [x for x in (claim.get("supported_by_facts") or []) if str(x).strip()]
-    sup_studies = [str(x).strip() for x in (claim.get("supported_by_studies") or []) if str(x).strip()]
+    sup_facts = [str(x).strip() for x in (claim.get("supported_by_facts") or []) if x is not None and str(x).strip()]
+    sup_studies = [str(x).strip() for x in (claim.get("supported_by_studies") or []) if x is not None and str(x).strip()]
     if sup_facts or not sup_studies:
         return False
     return all(is_study_quarantined(studies_audit.get(sid)) for sid in sup_studies)
@@ -223,7 +223,7 @@ def audit_quarantine_compliance(
         tier = str(c.get("tier") or "").strip().lower()
         if tier in ("retracted", "exploratory_withheld") or c.get("superseded_by"):
             continue
-        sup_studies = [str(s).strip() for s in (c.get("supported_by_studies") or []) if str(s).strip()]
+        sup_studies = [str(s).strip() for s in (c.get("supported_by_studies") or []) if s is not None and str(s).strip()]
         q_studies = [sid for sid in sup_studies if is_study_quarantined(studies_audit.get(sid))]
         if not q_studies:
             continue
@@ -243,7 +243,7 @@ def audit_quarantine_compliance(
             continue
 
         mags = _extract_policy_magnitudes(combined_text)
-        sup_facts = [x for x in (c.get("supported_by_facts") or []) if str(x).strip()]
+        sup_facts = [str(x).strip() for x in (c.get("supported_by_facts") or []) if x is not None and str(x).strip()]
         admitted_studies = [sid for sid in sup_studies if sid not in q_studies]
         exclusively_quarantined = (not sup_facts) and (not admitted_studies)
 
@@ -269,6 +269,13 @@ def audit_quarantine_compliance(
         warnings.extend(check_markdown_quarantine_leaks(brief_md, studies_audit, ledger=ledger))
 
     return warnings
+
+
+def _first_not_none(*vals: Any) -> Any:
+    for v in vals:
+        if v is not None:
+            return v
+    return None
 
 
 def _finite_float(val: Any) -> float | None:
@@ -314,55 +321,113 @@ def _extract_interval(val: Any) -> tuple[float, float] | None:
     return None
 
 
-def _has_burnin_metadata(cal: dict[str, Any]) -> bool:
-    """Detect burn-in equilibrium / stationarity metadata in calibration.json."""
+def _classify_burnin_value(val: Any) -> str | None:
+    """Classify a single burn-in / equilibrium / stationarity entry as passed | failed | logged | None."""
+    if val is None or val == "" or val == {} or val == []:
+        return None
+    if isinstance(val, bool):
+        return "passed" if val else "failed"
+    if isinstance(val, (int, float)):
+        if not math.isfinite(float(val)):
+            return "failed"
+        return "failed" if float(val) <= 0 else "logged"
+    if isinstance(val, str):
+        s = val.strip().lower()
+        if s in ("fail", "failed", "false", "error", "diverged", "non_stationary", "not_converged"):
+            return "failed"
+        if s in ("pass", "passed", "ok", "true", "converged", "stationary"):
+            return "passed"
+        return "logged"
+    if isinstance(val, dict):
+        saw_pass = False
+        for bk in ("passed", "ok", "converged", "stationary", "equilibrium_reached", "burnin_ok"):
+            if bk in val:
+                bv = val[bk]
+                if bv is False:
+                    return "failed"
+                if bv is True:
+                    saw_pass = True
+        for sk in ("status", "result", "verdict"):
+            if sk in val and val[sk] is not None:
+                sv = str(val[sk]).strip().lower()
+                if sv in ("fail", "failed", "false", "error", "diverged", "non_stationary", "not_converged"):
+                    return "failed"
+                if sv in ("pass", "passed", "ok", "true", "converged", "stationary"):
+                    saw_pass = True
+        for nk in ("steps", "n_steps", "years", "n_years", "burn_in_years", "burnin_years", "burn_in_steps", "burnin_steps"):
+            if nk in val and val[nk] is not None:
+                fv = _finite_float(val[nk])
+                if fv is not None and fv <= 0:
+                    return "failed"
+        return "passed" if saw_pass else "logged"
+    return "logged"
 
-    def _walk(obj: Any, parents: tuple[str, ...]) -> bool:
+
+def _inspect_burnin_metadata(cal: dict[str, Any]) -> tuple[bool, str | None]:
+    """Detect burn-in equilibrium / stationarity metadata and status in calibration.json.
+
+    Returns `(has_burnin_check, burnin_check_status)` where `burnin_check_status` is
+    `'passed' | 'failed' | 'logged' | None` and `has_burnin_check` is `True` only when
+    burn-in metadata is present and NOT failed.
+    """
+    statuses: list[str] = []
+
+    def _walk(obj: Any, parents: tuple[str, ...]) -> None:
         if not isinstance(obj, dict):
-            return False
+            return
         for k, v in obj.items():
             kl = str(k).strip().lower()
-            is_nonempty = v is not None and v is not False and v != "" and v != {} and v != []
-            if is_nonempty:
-                if any(
-                    tok in kl
-                    for tok in (
-                        "burnin_check",
-                        "burn_in_check",
-                        "burnin_equilib",
-                        "burn_in_equilib",
-                        "burnin_stationar",
-                        "burn_in_stationar",
-                        "equilib",
-                        "steady_state",
-                        "steadystate",
-                        "spinup_check",
-                        "spin_up_check",
-                    )
-                ):
-                    return True
-                if (
-                    any(tok in kl for tok in ("burnin", "burn_in", "spinup", "spin_up"))
-                    and not any(
-                        p in ("sampler", "smc_telemetry", "mcmc", "sampler_history")
-                        for p in parents
-                    )
-                ):
-                    return True
-                if (
-                    "stationar" in kl
-                    and not any(excl in kl for excl in ("fold", "rolling", "wape"))
-                    and not any(
-                        p in ("rolling_origin", "memo_gates", "gates", "gate_table")
-                        for p in parents
-                    )
-                ):
-                    return True
-            if isinstance(v, dict) and _walk(v, parents + (kl,)):
-                return True
-        return False
+            matched = False
+            if any(
+                tok in kl
+                for tok in (
+                    "burnin_check",
+                    "burn_in_check",
+                    "burnin_equilib",
+                    "burn_in_equilib",
+                    "burnin_stationar",
+                    "burn_in_stationar",
+                    "equilib",
+                    "steady_state",
+                    "steadystate",
+                    "spinup_check",
+                    "spin_up_check",
+                )
+            ):
+                matched = True
+            elif (
+                any(tok in kl for tok in ("burnin", "burn_in", "spinup", "spin_up"))
+                and not any(
+                    p in ("sampler", "smc_telemetry", "mcmc", "sampler_history")
+                    for p in parents
+                )
+            ):
+                matched = True
+            elif (
+                "stationar" in kl
+                and not any(excl in kl for excl in ("fold", "rolling", "wape"))
+                and not any(
+                    p in ("rolling_origin", "memo_gates", "gates", "gate_table")
+                    for p in parents
+                )
+            ):
+                matched = True
 
-    return _walk(cal, ())
+            if matched:
+                st = _classify_burnin_value(v)
+                if st is not None:
+                    statuses.append(st)
+            if isinstance(v, dict):
+                _walk(v, parents + (kl,))
+
+    _walk(cal, ())
+    if not statuses:
+        return False, None
+    if "failed" in statuses:
+        return False, "failed"
+    if "passed" in statuses:
+        return True, "passed"
+    return True, "logged"
 
 
 def _param_entry_has_tension(info: dict[str, Any]) -> bool:
@@ -452,13 +517,24 @@ def _extract_tension_flags(cal: dict[str, Any]) -> list[str]:
                     continue
                 pval_post = post_med_map[pname]
                 med = (
-                    _finite_float(pval_post.get("median") or pval_post.get("post_median") or pval_post.get("p50"))
+                    _finite_float(
+                        _first_not_none(
+                            pval_post.get("median"),
+                            pval_post.get("post_median"),
+                            pval_post.get("p50"),
+                        )
+                    )
                     if isinstance(pval_post, dict)
                     else _finite_float(pval_post)
                 )
                 ci = (
                     _extract_interval(
-                        pval.get("ci95") or pval.get("ci_95") or pval.get("prior_95ci") or pval
+                        _first_not_none(
+                            pval.get("ci95"),
+                            pval.get("ci_95"),
+                            pval.get("prior_95ci"),
+                            pval,
+                        )
                     )
                     if isinstance(pval, dict)
                     else _extract_interval(pval)
@@ -466,11 +542,13 @@ def _extract_tension_flags(cal: dict[str, Any]) -> list[str]:
                 if ci is not None and med is not None and (med < ci[0] or med > ci[1]):
                     flags.add(str(pname))
                 elif isinstance(pval, dict):
-                    pm = _finite_float(pval.get("mean") if pval.get("mean") is not None else pval.get("prior_mean"))
-                    ps = _finite_float(pval.get("sd") if pval.get("sd") is not None else pval.get("prior_sd"))
+                    pm = _finite_float(_first_not_none(pval.get("mean"), pval.get("prior_mean")))
+                    ps = _finite_float(_first_not_none(pval.get("sd"), pval.get("prior_sd")))
                     ctr = med
                     if ctr is None and isinstance(pval_post, dict):
-                        ctr = _finite_float(pval_post.get("mean") or pval_post.get("post_mean"))
+                        ctr = _finite_float(
+                            _first_not_none(pval_post.get("mean"), pval_post.get("post_mean"))
+                        )
                     if pm is not None and ps is not None and ps > 0 and ctr is not None:
                         if abs(ctr - pm) / ps > 2.5:
                             flags.add(str(pname))
@@ -607,8 +685,6 @@ def _extract_rhat_ess(cal: dict[str, Any]) -> tuple[float | None, float | None]:
         "threshold",
         "limit",
         "required",
-        "met",
-        "ok",
         "passed",
         "history",
         "note",
@@ -623,12 +699,18 @@ def _extract_rhat_ess(cal: dict[str, Any]) -> tuple[float | None, float | None]:
         "rolling_origin",
         "particle_filter",
         "state_space_likelihood",
-        "consortium_boxloop",
+        "boxloop",
         "prototype",
         "pre_calibration",
         "synthetic_recovery",
         "stage1_micro",
     )
+
+    def _should_skip_key(kl: str) -> bool:
+        if kl in ("met", "ok") or kl.endswith(("_met", "_ok")) or kl.startswith(("met_", "ok_")):
+            return True
+        return any(tok in kl for tok in _SKIP_SUBSTRS)
+
     _PRIMARY_RHAT = {"rhat_max", "max_rhat", "posterior_rhat", "rhat", "max_r_hat", "r_hat_max"}
     _FALLBACK_RHAT = {"max_fold_rhat", "fold_rhat_max"}
     _BY_PARAM_RHAT = {"rhat_by_param", "rhat_per_param"}
@@ -647,48 +729,59 @@ def _extract_rhat_ess(cal: dict[str, Any]) -> tuple[float | None, float | None]:
     _FALLBACK_ESS = {"min_fold_ess", "fold_ess"}
     _BY_PARAM_ESS = {"ess_by_param", "ess_per_param"}
 
-    def _collect_shallow(obj: Any) -> None:
+    def _collect_shallow(obj: Any, *, collect_rhat: bool = True, collect_ess: bool = True) -> None:
         if not isinstance(obj, dict):
             return
         for k, v in obj.items():
             kl = str(k).strip().lower()
-            if any(tok in kl for tok in _SKIP_SUBSTRS):
+            if _should_skip_key(kl):
                 continue
-            if kl in _PRIMARY_RHAT:
-                f = _finite_float(v)
-                if f is not None:
-                    primary_rhats.append(f)
-            elif kl in _FALLBACK_RHAT:
-                f = _finite_float(v)
-                if f is not None:
-                    fallback_rhats.append(f)
-            elif kl in _BY_PARAM_RHAT and isinstance(v, dict):
-                for pv in v.values():
-                    f = _finite_float(pv)
+            if collect_rhat:
+                if kl in _PRIMARY_RHAT:
+                    f = _finite_float(v)
                     if f is not None:
                         primary_rhats.append(f)
-            elif kl in _PRIMARY_ESS:
-                f = _finite_float(v)
-                if f is not None:
-                    primary_ess.append(f)
-            elif kl in _FALLBACK_ESS:
-                if isinstance(v, dict):
+                elif kl in _FALLBACK_RHAT:
+                    f = _finite_float(v)
+                    if f is not None:
+                        fallback_rhats.append(f)
+                elif kl in _BY_PARAM_RHAT and isinstance(v, dict):
                     for pv in v.values():
                         f = _finite_float(pv)
                         if f is not None:
-                            fallback_ess.append(f)
-                else:
+                            primary_rhats.append(f)
+            if collect_ess:
+                if kl in _PRIMARY_ESS:
                     f = _finite_float(v)
                     if f is not None:
-                        fallback_ess.append(f)
-            elif kl in _BY_PARAM_ESS and isinstance(v, dict):
-                for pv in v.values():
-                    f = _finite_float(pv)
-                    if f is not None:
                         primary_ess.append(f)
+                elif kl in _FALLBACK_ESS:
+                    if isinstance(v, dict):
+                        for pv in v.values():
+                            f = _finite_float(pv)
+                            if f is not None:
+                                fallback_ess.append(f)
+                    else:
+                        f = _finite_float(v)
+                        if f is not None:
+                            fallback_ess.append(f)
+                elif kl in _BY_PARAM_ESS and isinstance(v, dict):
+                    for pv in v.values():
+                        f = _finite_float(pv)
+                        if f is not None:
+                            primary_ess.append(f)
 
     # 1. Check canonical posterior scopes first (avoids CV folds, retry histories, particle-filter inner audits)
-    _SUBSCOPES = ("sampler", "diagnostics", "mcmc", "convergence", "posterior", "posterior_diagnostics")
+    _SUBSCOPES = (
+        "sampler",
+        "diagnostics",
+        "mcmc",
+        "convergence",
+        "convergence_metrics",
+        "metrics",
+        "posterior",
+        "posterior_diagnostics",
+    )
     _collect_shallow(cal)
     for sk in _SUBSCOPES:
         if isinstance(cal.get(sk), dict):
@@ -702,15 +795,17 @@ def _extract_rhat_ess(cal: dict[str, Any]) -> tuple[float | None, float | None]:
                     if isinstance(hv.get(sk), dict):
                         _collect_shallow(hv[sk])
 
-    # 2. If still missing either metric, perform a guarded recursive walk
-    if not primary_rhats or not primary_ess:
+    # 2. Only scan nested dicts for whichever metric(s) are still missing
+    need_rhat = not primary_rhats
+    need_ess = not primary_ess
+    if need_rhat or need_ess:
         def _walk_guarded(obj: Any) -> None:
             if not isinstance(obj, dict):
                 return
-            _collect_shallow(obj)
+            _collect_shallow(obj, collect_rhat=need_rhat, collect_ess=need_ess)
             for k, v in obj.items():
                 kl = str(k).strip().lower()
-                if any(tok in kl for tok in _SKIP_SUBSTRS):
+                if _should_skip_key(kl):
                     continue
                 if isinstance(v, dict):
                     _walk_guarded(v)
@@ -760,6 +855,7 @@ def extract_parameter_health(
                 "calibration_exists": False,
                 "engine_exists": engine_path is not None,
                 "has_burnin_check": False,
+                "burnin_check_status": None,
                 "engine_has_burnin_or_equilibrium": engine_has_burnin,
                 "prior_posterior_tension_flags": [],
                 "fixed_params_declared": 0,
@@ -772,12 +868,14 @@ def extract_parameter_health(
 
     fixed_count, stage1_declared = _extract_fixed_params_info(cal)
     rhat_max, ess_min = _extract_rhat_ess(cal)
+    has_burnin, burnin_status = _inspect_burnin_metadata(cal)
 
     return (
         {
             "calibration_exists": True,
             "engine_exists": engine_path is not None,
-            "has_burnin_check": _has_burnin_metadata(cal),
+            "has_burnin_check": has_burnin,
+            "burnin_check_status": burnin_status,
             "engine_has_burnin_or_equilibrium": engine_has_burnin,
             "prior_posterior_tension_flags": _extract_tension_flags(cal),
             "fixed_params_declared": fixed_count,
@@ -988,8 +1086,17 @@ def audit_study_dir(study_dir: Path | str, study_id: str | None = None) -> dict[
     verify_metrics = verify_rep.get("metrics") if isinstance(verify_rep.get("metrics"), dict) else {}
 
     holdout_wape = gov.get("holdout_wape")
-    if holdout_wape is None and isinstance(verify_metrics.get("holdout_wape"), (int, float)):
-        holdout_wape = float(verify_metrics["holdout_wape"])
+    if holdout_wape is None:
+        holdout_wape = _finite_float(verify_metrics.get("holdout_wape"))
+
+    def _is_pivotal_impact(raw: Any) -> bool:
+        imp = str(raw or "").strip().lower()
+        return (
+            "pivotal" in imp
+            and "non_pivotal" not in imp
+            and "non-pivotal" not in imp
+            and "not pivotal" not in imp
+        )
 
     open_pivotal_count = gov.get("open_pivotal_count")
     if open_pivotal_count is None:
@@ -998,8 +1105,7 @@ def audit_study_dir(study_dir: Path | str, study_id: str | None = None) -> dict[
             open_pivotal_count = sum(
                 1
                 for issue in crit_json["critical_issues"]
-                if isinstance(issue, dict)
-                and "pivotal" in str(issue.get("decision_impact") or "").lower()
+                if isinstance(issue, dict) and _is_pivotal_impact(issue.get("decision_impact"))
             )
 
     tier_counts = gov.get("tier_counts")
@@ -1024,13 +1130,18 @@ def audit_study_dir(study_dir: Path | str, study_id: str | None = None) -> dict[
     study_admission = gov.get("study_admission")
     if study_admission is None:
         hard_codes = verify_rep.get("hard_codes") if isinstance(verify_rep.get("hard_codes"), list) else []
+        has_open_piv = open_pivotal_count is not None and open_pivotal_count > 0
         if meta.get("verify_ok") is False:
-            if hard_codes == ["HOLDOUT_LOOKS_MISMATCH"] and seal.get("frozen_integrity_ok") is True:
+            if (
+                hard_codes == ["HOLDOUT_LOOKS_MISMATCH"]
+                and seal.get("frozen_integrity_ok") is True
+                and not has_open_piv
+            ):
                 study_admission = "admit_scoped"
             else:
                 study_admission = "exploratory_withheld"
         elif meta.get("verify_ok") is True:
-            study_admission = "admit_scoped"
+            study_admission = "pivotal_blocked" if has_open_piv else "admit_scoped"
 
     posterior_ess = gov.get("posterior_ess")
     if posterior_ess is None and isinstance(param_health, dict):

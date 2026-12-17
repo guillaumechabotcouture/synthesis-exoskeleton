@@ -176,7 +176,8 @@ exoskeleton publish <ledger_dir> <out_dir> \
   [--next-steps <next_steps.yaml>] \
   [--brief-stem READOUT_BRIEF] \
   [--docx] \
-  [--zip-out <release_bundle.zip>]
+  [--zip-out <release_bundle.zip>] \
+  [--strict-quarantine]
 
 # Standalone Markdown (+ embedded PNGs) -> styled Word .docx
 exoskeleton docx <brief.md> [-o <brief.docx>]

@@ -131,6 +131,20 @@ def classify_author_type(entry: dict[str, Any] | None) -> str:
     return "ai_agent"
 
 
+def summarize_review_provenance(
+    ledger: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, int]:
+    """Count human vs. AI-agent critiques and notes across a loaded ledger."""
+    critiques_vals = list((ledger.get("critiques") or {}).values())
+    notes_vals = list((ledger.get("notes") or {}).values())
+    return {
+        "human_critiques": sum(1 for c in critiques_vals if classify_author_type(c) == "human"),
+        "ai_critiques": sum(1 for c in critiques_vals if classify_author_type(c) != "human"),
+        "human_notes": sum(1 for n in notes_vals if classify_author_type(n) == "human"),
+        "ai_notes": sum(1 for n in notes_vals if classify_author_type(n) != "human"),
+    }
+
+
 def _normalize_json_scalars(obj: Any) -> Any:
     """Recursively convert YAML date/datetime scalars to ISO strings for JSON export."""
     if isinstance(obj, (_dt.date, _dt.datetime)):

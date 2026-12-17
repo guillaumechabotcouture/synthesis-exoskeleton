@@ -22,6 +22,7 @@ Renders:
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -37,7 +38,12 @@ from exoskeleton.audit import (
     is_claim_quarantined,
     is_study_quarantined,
 )
-from exoskeleton.ledger import classify_author_type, load_ledger, validate_ledger
+from exoskeleton.ledger import (
+    classify_author_type,
+    load_ledger,
+    summarize_review_provenance,
+    validate_ledger,
+)
 
 AUTHOR_TYPE_BADGES = {
     "human": "[Human]",
@@ -108,6 +114,8 @@ _IGNORE_ACRONYMS = {
 
 def _safe_filename_stem(name: str, label: str = "filename") -> str:
     s = str(name).strip()
+    if "\x00" in s:
+        raise ValueError(f"Unsafe {label}: {name!r}")
     p = Path(s)
     if (
         not s
@@ -119,6 +127,16 @@ def _safe_filename_stem(name: str, label: str = "filename") -> str:
     ):
         raise ValueError(f"Unsafe {label}: {name!r}")
     return s
+
+
+def _safe_finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _md_cell(val: Any) -> str:
@@ -179,6 +197,7 @@ def _has_parameter_health(aud: dict[str, Any] | None) -> bool:
         ph.get("calibration_exists")
         or ph.get("engine_exists")
         or ph.get("has_burnin_check")
+        or ph.get("burnin_check_status") is not None
         or ph.get("prior_posterior_tension_flags")
         or ph.get("fixed_params_declared")
         or ph.get("stage1_micro_declared")
@@ -196,7 +215,14 @@ def _format_parameter_health(
         return "n/a"
     ph = (aud or {}).get("parameter_health") or {}
     parts: list[str] = []
-    if ph.get("has_burnin_check"):
+    burnin_status = ph.get("burnin_check_status")
+    if burnin_status == "failed":
+        parts.append("Burn-in: FAIL")
+    elif burnin_status == "passed":
+        parts.append("Burn-in: ok")
+    elif burnin_status == "logged":
+        parts.append("Burn-in: logged")
+    elif ph.get("has_burnin_check"):
         parts.append("Burn-in: ok")
     elif ph.get("engine_has_burnin_or_equilibrium"):
         parts.append("Burn-in: code-only")
@@ -221,17 +247,17 @@ def _format_parameter_health(
         parts.append("Stage1: yes")
 
     if include_convergence:
-        rhat = (aud or {}).get("posterior_rhat")
+        rhat = _safe_finite_float((aud or {}).get("posterior_rhat"))
         if rhat is None:
-            rhat = ph.get("rhat_max")
-        ess = (aud or {}).get("posterior_ess")
+            rhat = _safe_finite_float(ph.get("rhat_max"))
+        ess = _safe_finite_float((aud or {}).get("posterior_ess"))
         if ess is None:
-            ess = ph.get("ess_min")
+            ess = _safe_finite_float(ph.get("ess_min"))
         conv_bits = []
         if rhat is not None:
-            conv_bits.append(f"R-hat {float(rhat):.3f}")
+            conv_bits.append(f"R-hat {rhat:.3f}")
         if ess is not None:
-            conv_bits.append(f"ESS {float(ess):.0f}")
+            conv_bits.append(f"ESS {ess:.0f}")
         if conv_bits:
             parts.append(" / ".join(conv_bits))
 
@@ -299,12 +325,15 @@ def _render_study_telemetry_table(
         ]
     for sid, rel in study_rows:
         aud = studies_audit.get(sid, {})
-        wape = f"{aud['holdout_wape'] * 100:.1f}%" if aud.get("holdout_wape") is not None else "n/a"
-        looks = aud.get("holdout_looks", "n/a")
-        scen_ok = (aud.get("scenarios") or {}).get("clean", "n/a")
+        wape_f = _safe_finite_float(aud.get("holdout_wape"))
+        wape = f"{wape_f * 100:.1f}%" if wape_f is not None else "n/a"
+        looks = "n/a" if aud.get("holdout_looks") is None else aud["holdout_looks"]
+        scen_clean = (aud.get("scenarios") or {}).get("clean")
+        scen_ok = "n/a" if scen_clean is None else scen_clean
         piv = aud.get("open_pivotal_count")
         piv_s = "n/a" if piv is None else str(piv)
-        adm = str(aud.get("study_admission", "n/a"))
+        raw_adm = aud.get("study_admission")
+        adm = "n/a" if raw_adm is None or not str(raw_adm).strip() else str(raw_adm)
         if is_study_quarantined(aud):
             adm = f"{adm} [QUARANTINED]"
         if show_param_health:
@@ -429,7 +458,6 @@ def _render_evidence_packet(
     open_crits = [
         c for c in critiques if str(c.get("status", "open")).lower() in _UNRESOLVED_CRITIQUE_STATUSES
     ]
-    resolved_crits = [c for c in critiques if str(c.get("status", "")).lower() == "resolved"]
     linked_notes = _notes_for_target(ledger, claim_id)
 
     sup_facts = [facts[f] for f in claim.get("supported_by_facts", []) if f in facts]
@@ -1056,15 +1084,13 @@ def _render_master_brief(
         if str(n.get("kind", "")).lower() in ("gap", "question", "untested_mechanism", "data_need")
     ]
     if open_all or gap_notes:
-        n_h_cr = sum(1 for c in critiques.values() if classify_author_type(c) == "human")
-        n_ai_cr = len(critiques) - n_h_cr
-        n_h_n = sum(1 for n in notes.values() if classify_author_type(n) == "human")
-        n_ai_n = len(notes) - n_h_n
+        prov = summarize_review_provenance(ledger)
         lines += [
             "## Appendix B. Open Critiques, Logical-Link Audits & Research Gaps",
             "",
-            f"*Review provenance: {_plural(n_h_cr, 'human critique')}, {_plural(n_ai_cr, 'AI-agent critique')}; "
-            f"{_plural(n_h_n, 'human note')}, {_plural(n_ai_n, 'AI-agent note')}.*",
+            f"*Review provenance: {_plural(prov['human_critiques'], 'human critique')}, "
+            f"{_plural(prov['ai_critiques'], 'AI-agent critique')}; "
+            f"{_plural(prov['human_notes'], 'human note')}, {_plural(prov['ai_notes'], 'AI-agent note')}.*",
             "",
         ]
         if open_all:
@@ -1123,17 +1149,24 @@ def _render_master_brief(
             a = studies_audit[sid]
             ph = a.get("parameter_health") if isinstance(a.get("parameter_health"), dict) else {}
             wave = f" ({a['wave']})" if a.get("wave") else ""
-            ess_val = a.get("posterior_ess") if a.get("posterior_ess") is not None else ph.get("ess_min")
-            rhat_val = a.get("posterior_rhat") if a.get("posterior_rhat") is not None else ph.get("rhat_max")
-            ess = f"{float(ess_val):.0f}" if ess_val is not None else "n/a"
-            rhat = f"{float(rhat_val):.3f}" if rhat_val is not None else "n/a"
-            wape = f"{a['holdout_wape'] * 100:.1f}%" if a.get("holdout_wape") is not None else "n/a"
-            looks = a.get("holdout_looks", "n/a")
-            v_ok = "Pass" if a.get("verify_ok") else str(a.get("verify_ok"))
+            ess_val = _safe_finite_float(a.get("posterior_ess"))
+            if ess_val is None:
+                ess_val = _safe_finite_float(ph.get("ess_min"))
+            rhat_val = _safe_finite_float(a.get("posterior_rhat"))
+            if rhat_val is None:
+                rhat_val = _safe_finite_float(ph.get("rhat_max"))
+            ess = f"{ess_val:.0f}" if ess_val is not None else "n/a"
+            rhat = f"{rhat_val:.3f}" if rhat_val is not None else "n/a"
+            wape_f = _safe_finite_float(a.get("holdout_wape"))
+            wape = f"{wape_f * 100:.1f}%" if wape_f is not None else "n/a"
+            looks = "n/a" if a.get("holdout_looks") is None else a["holdout_looks"]
+            v_raw = a.get("verify_ok")
+            v_ok = "Pass" if v_raw is True else ("n/a" if v_raw is None else str(v_raw))
             c_ok = "Clean" if (a.get("scenarios") or {}).get("clean") else "Check"
             piv = a.get("open_pivotal_count")
             piv_s = "n/a" if piv is None else str(piv)
-            adm = str(a.get("study_admission", "n/a"))
+            raw_adm = a.get("study_admission")
+            adm = "n/a" if raw_adm is None or not str(raw_adm).strip() else str(raw_adm)
             if is_study_quarantined(a):
                 adm = f"{adm} [QUARANTINED]"
             if show_ph_app:
@@ -1815,17 +1848,32 @@ def publish_release(
             raise ValueError(f"{rp}: expected JSON object mapping claim_id -> hits list")
         rag_by_claim = loaded_r
 
-    dest = Path(out_dir)
-    packets_dir = dest / "evidence_packets"
-    packets_dir.mkdir(parents=True, exist_ok=True)
-    release_files: list[Path] = []
-
     figures_manifest: list[dict[str, str]] = []
+    fdir: Path | None = None
     if figures_dir is not None:
         fdir = Path(figures_dir)
         if not fdir.is_dir():
             raise FileNotFoundError(f"figures_dir does not exist: {fdir}")
         figures_manifest = _load_figures_manifest(fdir, narrative)
+
+    brief_md = (
+        custom_brief_text
+        if custom_brief_text is not None
+        else _render_master_brief(ledger, studies_audit, narrative, figures_manifest)
+    )
+    quarantine_warnings = audit_quarantine_compliance(ledger, studies_audit, brief_md=brief_md)
+    if strict_quarantine and quarantine_warnings:
+        raise ValueError(
+            "Cannot publish release — quarantined policy magnitude leaks detected:\n- "
+            + "\n- ".join(w["message"] for w in quarantine_warnings)
+        )
+
+    dest = Path(out_dir)
+    packets_dir = dest / "evidence_packets"
+    packets_dir.mkdir(parents=True, exist_ok=True)
+    release_files: list[Path] = []
+
+    if fdir is not None:
         dst_figs = dest / "figures"
         dst_figs.mkdir(parents=True, exist_ok=True)
         active_fig_names = {f["filename"] for f in figures_manifest}
@@ -1888,18 +1936,6 @@ def publish_release(
     index_path.write_text("\n".join(index_lines) + "\n", encoding="utf-8")
     release_files.append(index_path)
 
-    brief_md = (
-        custom_brief_text
-        if custom_brief_text is not None
-        else _render_master_brief(ledger, studies_audit, narrative, figures_manifest)
-    )
-    quarantine_warnings = audit_quarantine_compliance(ledger, studies_audit, brief_md=brief_md)
-    if strict_quarantine and quarantine_warnings:
-        raise ValueError(
-            "Cannot publish release — quarantined policy magnitude leaks detected:\n- "
-            + "\n- ".join(w["message"] for w in quarantine_warnings)
-        )
-
     brief_path = dest / f"{safe_stem}.md"
     brief_path.write_text(brief_md, encoding="utf-8")
     release_files.append(brief_path)
@@ -1936,14 +1972,7 @@ def publish_release(
         re.search(r"^#{1,3}\s+.*\b(References|Sources|Bibliography)\b", brief_md, re.MULTILINE | re.IGNORECASE)
     )
 
-    critiques_vals = list(ledger.get("critiques", {}).values())
-    notes_vals = list(ledger.get("notes", {}).values())
-    review_provenance = {
-        "human_critiques": sum(1 for c in critiques_vals if classify_author_type(c) == "human"),
-        "ai_critiques": sum(1 for c in critiques_vals if classify_author_type(c) != "human"),
-        "human_notes": sum(1 for n in notes_vals if classify_author_type(n) == "human"),
-        "ai_notes": sum(1 for n in notes_vals if classify_author_type(n) != "human"),
-    }
+    review_provenance = summarize_review_provenance(ledger)
 
     return {
         "ok": True,

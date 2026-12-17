@@ -28,7 +28,13 @@ from exoskeleton.iterate import (
     resolve_final_patch_plan,
     run_hybrid_iteration,
 )
-from exoskeleton.ledger import classify_author_type, export_snapshot, load_ledger, validate_ledger
+from exoskeleton.ledger import (
+    classify_author_type,
+    export_snapshot,
+    load_ledger,
+    summarize_review_provenance,
+    validate_ledger,
+)
 from exoskeleton.plan import (
     PlanConfig,
     PlanResult,
@@ -110,6 +116,7 @@ __all__ = [
     "run_blind_review_panel",
     "run_epistemic_plan",
     "run_hybrid_iteration",
+    "summarize_review_provenance",
     "validate_ledger",
     "validate_next_steps",
 ]

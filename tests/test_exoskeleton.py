@@ -1384,5 +1384,190 @@ def test_primed_review_lenses_and_plan_physics_human_signals(tmp_path: Path) -> 
     assert "Human Critique `CR-HUMAN`" in ctx
 
 
+def test_bundle_security_symlinks_traversal_empty_path_hygiene_and_versioned_zip(tmp_path: Path) -> None:
+    """Covers Blockers #1, #2, #3, #4, #8: symlinks, path traversal, rmtree guard, empty study path, fail-closed hygiene, versioned ZIP."""
+    ledger_dir = tmp_path / "sec_ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+
+    # Outside file that a symlink tries to exfiltrate
+    outside_secret = tmp_path / "outside_secret.csv"
+    outside_secret.write_text("secret_col\nTOPSECRET\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "exfil.csv").write_text("x\n1\n", encoding="utf-8")
+
+    # Study with symlinks, broadened forbidden files, expanded secrets, AND allowed holdout_seal_audit.json
+    study = ledger_dir / "sim-01"
+    (study / "output").mkdir(parents=True)
+    (study / "data_collected" / "my_local_redacted_sub").mkdir(parents=True)
+    (study / "output" / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\narm_a,cost,10,8,12\n",
+        encoding="utf-8",
+    )
+    (study / "output" / "holdout_seal_audit.json").write_text(
+        json.dumps({"holdout_looks": 1, "seal_status": "locked"}),
+        encoding="utf-8",
+    )
+    (study / "data_collected" / "clean.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    # Symlink file & symlink directory escape attempts
+    (study / "data_collected" / "link_out.csv").symlink_to(outside_secret)
+    (study / "data").symlink_to(outside_dir)
+    # Broadened forbidden filenames/dirs
+    (study / "data_collected" / "holdout.csv").write_text("h\n1\n", encoding="utf-8")
+    (study / "data_collected" / "holdouts.json").write_text("{}", encoding="utf-8")
+    (study / "data_collected" / "sealed_holdout_2025.csv").write_text("h\n1\n", encoding="utf-8")
+    (study / "data_collected" / "withheld_eval.csv").write_text("h\n1\n", encoding="utf-8")
+    (study / "data_collected" / ".env.prod").write_text("FOO=bar\n", encoding="utf-8")
+    (study / "data_collected" / "my_local_redacted_sub" / "x.csv").write_text("a\n1\n", encoding="utf-8")
+    # Expanded secret patterns
+    (study / "data_collected" / "gh_pat.txt").write_text(
+        "token=github_pat_1234567890abcdefghijklmno\n", encoding="utf-8"
+    )
+    (study / "data_collected" / "aws_key.txt").write_text("AKIAIOSFODNN7EXAMPLE\n", encoding="utf-8")
+    (study / "data_collected" / "priv.txt").write_text(
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIE...\n", encoding="utf-8"
+    )
+    (study / "data_collected" / "svc.txt").write_text(
+        "key=sk-svcacct-abcdefghij1234567890\n", encoding="utf-8"
+    )
+
+    # Blocker #3: study entry with empty path MUST NOT silently bundle ledger_dir
+    studies_doc = yaml.safe_load((ledger_dir / "studies.yaml").read_text(encoding="utf-8"))
+    studies_doc["studies"].append({"study_id": "sim-empty-path", "wave": "w2", "path": ""})
+    (ledger_dir / "studies.yaml").write_text(yaml.safe_dump(studies_doc), encoding="utf-8")
+
+    # Blocker #2: unsafe brief_stem and overlapping out_dir guards
+    with pytest.raises(ValueError, match="Unsafe brief_stem"):
+        build_inspectable_bundle(ledger_dir, tmp_path / "b_fail", brief_stem="../escape")
+    with pytest.raises(ValueError, match="overlapping ledger_dir"):
+        build_inspectable_bundle(ledger_dir, ledger_dir)
+    with pytest.raises(ValueError, match="overlapping ledger_dir"):
+        build_inspectable_bundle(ledger_dir, ledger_dir / "nested_bundle")
+    with pytest.raises(ValueError, match="overlapping ledger_dir"):
+        build_inspectable_bundle(ledger_dir, tmp_path)
+    assert (ledger_dir / "facts.yaml").is_file()  # ledger untouched!
+
+    # Blocker #8: versioned out_dir preserves `.2` in default zip filename (`Archive_v1.2.zip`)
+    ver_bundle = tmp_path / "Archive_v1.2"
+    res = build_inspectable_bundle(ledger_dir, ver_bundle, zip_output=True)
+    assert res["ok"] is True
+    assert res["study_count"] == 1  # sim-empty-path skipped cleanly!
+    assert not (ver_bundle / "studies" / "sim-empty-path").exists()
+    assert Path(res["zip"]).name == "Archive_v1.2.zip"
+    assert (ver_bundle / "studies" / "sim-01" / "output" / "holdout_seal_audit.json").is_file()
+    assert (ver_bundle / "studies" / "sim-01" / "data_collected" / "clean.csv").is_file()
+    assert not (ver_bundle / "studies" / "sim-01" / "data_collected" / "link_out.csv").exists()
+    assert not (ver_bundle / "studies" / "sim-01" / "data").exists()
+    for bad_name in (
+        "holdout.csv",
+        "holdouts.json",
+        "sealed_holdout_2025.csv",
+        "withheld_eval.csv",
+        ".env.prod",
+        "gh_pat.txt",
+        "aws_key.txt",
+        "priv.txt",
+        "svc.txt",
+    ):
+        assert not (ver_bundle / "studies" / "sim-01" / "data_collected" / bad_name).exists()
+    assert not (ver_bundle / "studies" / "sim-01" / "data_collected" / "my_local_redacted_sub").exists()
+
+    # Blocker #1: dangling symlink inside bundle triggers fail-closed hygiene error without crashing
+    (ver_bundle / "dangling_link.txt").symlink_to(tmp_path / "does_not_exist_target")
+    hyg_errs = audit_bundle_hygiene(ver_bundle)
+    assert any("Symlink present" in e for e in hyg_errs)
+    (ver_bundle / "dangling_link.txt").unlink()
+
+    # Blocker #4: oversized text file inside bundle is flagged fail-closed (not silently skipped)
+    (ver_bundle / "huge_unscanned.txt").write_text("x" * (16 * 1024 * 1024), encoding="utf-8")
+    hyg_errs2 = audit_bundle_hygiene(ver_bundle, max_data_file_mb=1.0)
+    assert any("Oversized text file" in e for e in hyg_errs2)
+    (ver_bundle / "huge_unscanned.txt").unlink()
+
+    # Blocker #2: unsafe study_id in studies.yaml is rejected before touching out_dir
+    bad_led = tmp_path / "bad_sid_ledger"
+    bad_led.mkdir()
+    _write_synthetic_ledger(bad_led)
+    (bad_led / "studies.yaml").write_text(
+        yaml.safe_dump({"studies": [{"study_id": "../escape", "path": "sim-01"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsafe study_id"):
+        build_inspectable_bundle(bad_led, tmp_path / "should_not_exist")
+
+
+def test_audit_blockers_burnin_fail_metrics_keys_zero_median_and_pivotal_parsing(tmp_path: Path) -> None:
+    """Covers Blockers #5, #6, #7: failed burn-in rendering, metrics/parameters R-hat/ESS, 0.0 median, non_pivotal impact, bool wape."""
+    from exoskeleton.publish import _format_parameter_health
+
+    # Blocker #5 + #6 + #7 in a single rich synthetic study
+    st = tmp_path / "sim-edge"
+    (st / "output").mkdir(parents=True)
+    (st / "output" / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\narm_a,cost,10,8,12\n",
+        encoding="utf-8",
+    )
+    (st / "v3_run_meta.json").write_text(json.dumps({"verify_ok": True}), encoding="utf-8")
+    # Blocker #7: bool holdout_wape must NOT become 1.0
+    (st / "v3_verify_report.json").write_text(
+        json.dumps({"metrics": {"holdout_wape": True}}),
+        encoding="utf-8",
+    )
+    # Blocker #7: "non_pivotal" / "not pivotal" must NOT be counted as pivotal!
+    (st / "cross_model_critique.json").write_text(
+        json.dumps(
+            {
+                "critical_issues": [
+                    {"decision_impact": "non_pivotal"},
+                    {"decision_impact": "non-pivotal"},
+                    {"decision_impact": "not pivotal for ranking"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Blocker #5 (failed burn-in), #6 (metrics key + missing-only guarded walk), #7 (0.0 posterior median)
+    (st / "output" / "calibration.json").write_text(
+        json.dumps(
+            {
+                "burnin_check": {"passed": False, "max_rel_drift": 0.35},
+                "convergence_metrics": {"rhat_max": 1.012},  # 'metrics' must NOT be skipped by 'met'
+                "nested_diagnostics": {"rhat_max": 1.99, "ess_min": 740.0},  # must NOT pollute already-found rhat_max!
+                "priors": {"zero_param": {"ci95": [1.0, 2.0]}},
+                "posteriors": {"zero_param": {"median": 0.0}},  # 0.0 is outside [1.0, 2.0] and MUST NOT be dropped!
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = audit_study_dir(st, study_id="sim-edge")
+    ph = res["parameter_health"]
+    assert ph["burnin_check_status"] == "failed"
+    assert ph["has_burnin_check"] is False
+    assert "Burn-in: FAIL" in _format_parameter_health(res)
+    assert "Burn-in: ok" not in _format_parameter_health(res)
+    assert ph["rhat_max"] == pytest.approx(1.012)
+    assert ph["ess_min"] == pytest.approx(740.0)
+    assert "zero_param" in ph["prior_posterior_tension_flags"]
+    assert res["holdout_wape"] is None
+    assert res["open_pivotal_count"] == 0
+    assert res["study_admission"] == "admit_scoped"
+
+    # Neutral burnin_years > 0 renders "Burn-in: logged", and pivotal issue blocks silent admit_scoped
+    (st / "output" / "calibration.json").write_text(json.dumps({"burnin_years": 50}), encoding="utf-8")
+    (st / "cross_model_critique.json").write_text(
+        json.dumps({"critical_issues": [{"decision_impact": "pivotal_magnitude"}]}),
+        encoding="utf-8",
+    )
+    res2 = audit_study_dir(st, study_id="sim-edge")
+    assert res2["parameter_health"]["burnin_check_status"] == "logged"
+    assert res2["parameter_health"]["has_burnin_check"] is True
+    assert "Burn-in: logged" in _format_parameter_health(res2)
+    assert res2["open_pivotal_count"] == 1
+    assert res2["study_admission"] == "pivotal_blocked"
+    assert res2["quarantined"] is True
+
+
+
 
 

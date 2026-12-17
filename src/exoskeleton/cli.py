@@ -34,15 +34,21 @@ def _write_text_creating_parents(path: Path | str, content: str) -> Path:
     return p
 
 
-def _parse_critic_specs(raw_specs: list[str], *, allow_web: bool = False, start_idx: int = 1) -> list[CriticSpec]:
-    """Parse `provider:role` or `provider:role:model` strings (model may contain `:`)."""
+def _parse_critic_specs(
+    raw_specs: list[str],
+    *,
+    allow_web: bool = False,
+    start_idx: int = 1,
+    default_role: str = "contrarian",
+) -> list[CriticSpec]:
+    """Parse `provider[:role[:model]]` strings (model may contain `:`)."""
     out: list[CriticSpec] = []
     for idx, token in enumerate(raw_specs, start=start_idx):
         parts = [p.strip() for p in token.split(":", 2)]
         provider = parts[0]
         if not provider:
             raise ValueError(f"Empty provider in critic spec: {token!r}")
-        role = parts[1] if len(parts) >= 2 and parts[1] else "contrarian"
+        role = parts[1] if len(parts) >= 2 and parts[1] else default_role
         model = parts[2] if len(parts) >= 3 and parts[2] else None
         out.append(
             CriticSpec(
@@ -285,19 +291,31 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("review requires at least one entry in --critics or --web-critics (or --lens --print-prompt)")
         if not context_text:
             context_text = "(no extra context files supplied)"
-        specs = _parse_critic_specs(args.critics, allow_web=bool(args.allow_web), start_idx=1)
-        specs += _parse_critic_specs(args.web_critics, allow_web=True, start_idx=len(specs) + 1)
-        if args.lens:
-            lens_instr = PRIMED_REVIEW_LENSES[args.lens]["priming_guidance"]
-            if args.bundle:
-                lens_instr += f"\nInspectable bundle path: {args.bundle}"
+        default_role = args.lens or "contrarian"
+        specs = _parse_critic_specs(
+            args.critics,
+            allow_web=bool(args.allow_web),
+            start_idx=1,
+            default_role=default_role,
+        )
+        specs += _parse_critic_specs(
+            args.web_critics,
+            allow_web=True,
+            start_idx=len(specs) + 1,
+            default_role=default_role,
+        )
+        if args.lens and args.bundle:
+            lens_instr = (
+                PRIMED_REVIEW_LENSES[args.lens]["priming_guidance"]
+                + f"\nInspectable bundle path: {args.bundle}"
+            )
             specs = [
                 CriticSpec(
                     name=s.name,
                     provider=s.provider,
-                    role=args.lens if s.role == "contrarian" else s.role,
+                    role=s.role,
                     model=s.model,
-                    instructions=s.instructions or lens_instr,
+                    instructions=lens_instr if s.role == args.lens else s.instructions,
                     allow_web=s.allow_web,
                     timeout_s=s.timeout_s,
                 )
