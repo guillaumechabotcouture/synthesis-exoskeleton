@@ -17,6 +17,9 @@ fundamental unit of scientific work:
 from __future__ import annotations
 
 import heapq
+import re
+import sqlite3
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +34,19 @@ VALID_ANSWER_STATUSES = {
     "empirical_gap",
 }
 _ACTIVE_PIVOTAL_STATUSES = {"open", "dissent", "evidence_limited"}
+_PRECEDENT_STOPWORDS = frozenset(
+    {
+        "about", "across", "after", "against", "alongside", "already", "also", "among",
+        "before", "between", "build", "builds", "cannot", "clear", "compare", "compared",
+        "could", "current", "data", "decision", "decisions", "does", "each", "evidence",
+        "first", "from", "have", "into", "known", "large", "main", "make", "matter",
+        "model", "models", "more", "most", "must", "need", "only", "other", "over",
+        "policy", "question", "real", "remaining", "results", "should", "still", "study",
+        "studies", "than", "that", "their", "them", "then", "these", "this", "those",
+        "under", "unknown", "using", "versus", "what", "when", "where", "which", "while",
+        "with", "without", "would", "year", "years",
+    }
+)
 
 
 def _as_text(val: Any) -> str:
@@ -383,11 +399,114 @@ def _describe_anchor(eid: str, ledger: dict[str, dict[str, dict[str, Any]]], aud
     return f"**`{eid}`**"
 
 
+def retrieve_question_precedents(
+    questions_doc: dict[str, Any],
+    rag_db_path: Path | str,
+    *,
+    top_k: int = 5,
+) -> dict[str, list[dict[str, Any]]]:
+    """Query a local SQLite FTS5 literature corpus (`papers` or `docs` + `chunks`/`chunks_fts`) per question.
+
+    Surfaces top matching prior papers for each question so writers reconcile new findings
+    against existing modeling/literature precedents rather than overlooking corpus prior art.
+    """
+    db_p = Path(rag_db_path)
+    if not db_p.is_file():
+        raise FileNotFoundError(f"RAG corpus SQLite database does not exist: {db_p}")
+
+    questions: dict[str, dict[str, Any]] = questions_doc.get("questions") or {}
+    con = sqlite3.connect(str(db_p))
+    try:
+        cur = con.cursor()
+        tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "chunks_fts" not in tables or "chunks" not in tables:
+            return {qid: [] for qid in questions}
+
+        meta_tbl = "papers" if "papers" in tables else ("docs" if "docs" in tables else None)
+        chunk_cols = {r[1] for r in cur.execute("PRAGMA table_info(chunks)").fetchall()}
+        id_col = "chunk_id" if "chunk_id" in chunk_cols else "rowid"
+        doc_fk = "doc_id" if "doc_id" in chunk_cols else ("paper_id" if "paper_id" in chunk_cols else None)
+        has_is_ref = "is_references" in chunk_cols
+        if not doc_fk:
+            return {qid: [] for qid in questions}
+
+        chunk_meta: dict[int, tuple[Any, bool]] = {}
+        ref_sel = "is_references" if has_is_ref else "0"
+        for cid, did, is_ref in cur.execute(f"SELECT {id_col}, {doc_fk}, {ref_sel} FROM chunks").fetchall():
+            chunk_meta[int(cid)] = (did, bool(is_ref))
+
+        docs_by_id: dict[Any, dict[str, Any]] = {}
+        if meta_tbl:
+            mcols = {r[1] for r in cur.execute(f"PRAGMA table_info({meta_tbl})").fetchall()}
+            pk = "doc_id" if "doc_id" in mcols else ("paper_id" if "paper_id" in mcols else "id")
+            want = [c for c in (pk, "year", "first_author", "journal", "title", "doi", "pmid", "source") if c in mcols]
+            for row in cur.execute(f"SELECT {', '.join(want)} FROM {meta_tbl}").fetchall():
+                rec = dict(zip(want, row))
+                docs_by_id[rec[pk]] = rec
+
+        out: dict[str, list[dict[str, Any]]] = {}
+        for qid, q in questions.items():
+            raw_text = " ".join(
+                _as_text(q.get(k)) for k in ("question", "known_before", "approach")
+            )
+            toks: list[str] = []
+            seen_tok: set[str] = set()
+            for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{3,}", raw_text.lower()):
+                clean_w = w.strip("_-")
+                if len(clean_w) >= 4 and clean_w not in _PRECEDENT_STOPWORDS and clean_w not in seen_tok:
+                    seen_tok.add(clean_w)
+                    toks.append(clean_w)
+            if not toks:
+                out[qid] = []
+                continue
+            fts_q = " OR ".join(f'"{t}"' for t in toks[:14])
+            try:
+                hits = cur.execute(
+                    "SELECT rowid, bm25(chunks_fts) FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT 400",
+                    (fts_q,),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                out[qid] = []
+                continue
+
+            by_doc: dict[Any, list[float]] = defaultdict(list)
+            for rowid, sc in hits:
+                cm = chunk_meta.get(int(rowid))
+                if cm is None:
+                    continue
+                did, is_ref = cm
+                if is_ref:
+                    continue
+                by_doc[did].append(float(sc))
+
+            ranked = sorted(by_doc.items(), key=lambda kv: (min(kv[1]), -len(kv[1])))[: max(1, int(top_k))]
+            items: list[dict[str, Any]] = []
+            for did, scores in ranked:
+                meta = docs_by_id.get(did, {"doc_id": did})
+                items.append(
+                    {
+                        "doc_id": did,
+                        "year": meta.get("year"),
+                        "first_author": meta.get("first_author") or "",
+                        "journal": meta.get("journal") or "",
+                        "title": meta.get("title") or str(meta.get("source") or did),
+                        "doi": meta.get("doi") or "",
+                        "pmid": meta.get("pmid") or "",
+                        "matched_chunks": len(scores),
+                    }
+                )
+            out[qid] = items
+        return out
+    finally:
+        con.close()
+
+
 def compile_argument_outline(
     questions_doc: dict[str, Any],
     ledger: dict[str, dict[str, dict[str, Any]]],
     studies_audit: dict[str, dict[str, Any]] | None = None,
     validation: dict[str, Any] | None = None,
+    precedents_by_qid: dict[str, list[dict[str, Any]]] | None = None,
 ) -> str:
     """Compile an ordered, pre-audited writer blueprint (`ARGUMENT_OUTLINE.md`) from `questions.yaml` + ledger."""
     val = validation if validation is not None else validate_questions(questions_doc, ledger, studies_audit)
@@ -482,6 +601,17 @@ def compile_argument_outline(
             lines.append(f"- **5. Core Answer & Interpretation:** {_as_text(q.get('answer_summary'))}")
         if _as_text(q.get("still_unknown")):
             lines.append(f"- **Still Unknown / Flip Triggers:** {_as_text(q.get('still_unknown'))}")
+        declared_precs = _as_str_list(q.get("prior_precedents"))
+        if declared_precs:
+            lines.append(f"- **Declared Prior Precedents to Reconcile:** {'; '.join(declared_precs)}")
+        if precedents_by_qid and precedents_by_qid.get(qid):
+            lines.append("- **Auto-Retrieved Corpus Precedents (Check Agreement / Disagreement Before Drafting):**")
+            for pr in precedents_by_qid[qid]:
+                yr = f" ({pr['year']})" if pr.get("year") else ""
+                auth = pr.get("first_author") or "Unknown"
+                jour = f" *{pr['journal']}*" if pr.get("journal") else ""
+                doi_s = f" · DOI `{pr['doi']}`" if pr.get("doi") else ""
+                lines.append(f"  - **{auth}{yr}**{jour}: {pr['title']}{doi_s}")
         visuals = _as_str_list(q.get("visual_elements"))
         if visuals:
             lines.append(f"- **Planned Visual Elements (Figures & Tables):** {'; '.join(visuals)}")

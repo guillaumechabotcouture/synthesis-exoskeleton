@@ -15,7 +15,12 @@ from exoskeleton.iterate import IterateConfig, run_hybrid_iteration
 from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
 from exoskeleton.plan import PlanConfig, run_epistemic_plan
 from exoskeleton.publish import compile_docx, publish_release
-from exoskeleton.questions import compile_argument_outline, load_questions, validate_questions
+from exoskeleton.questions import (
+    compile_argument_outline,
+    load_questions,
+    retrieve_question_precedents,
+    validate_questions,
+)
 from exoskeleton.rag import HybridRAG, make_openai_embed_fn
 from exoskeleton.refs import verify_markdown_references
 from exoskeleton.review import (
@@ -203,6 +208,8 @@ def main(argv: list[str] | None = None) -> int:
     p_out.add_argument("ledger_dir", help="Path to local YAML ledger directory.")
     p_out.add_argument("questions_yaml", help="Path to local questions.yaml file.")
     p_out.add_argument("--studies-audit", help="Optional studies_audit.json path for quarantine checks.")
+    p_out.add_argument("--rag-db", help="Optional local SQLite FTS5 corpus DB to auto-surface prior modeling precedents per question.")
+    p_out.add_argument("--top-k", type=int, default=4, help="Max corpus precedents retrieved per question when --rag-db is set (default: 4).")
     p_out.add_argument("-o", "--output", help="Optional Markdown path to write ARGUMENT_OUTLINE.md.")
     p_out.add_argument("--strict-orphans", action="store_true", help="Exit 1 if any active claim or primary fact is unanchored.")
     p_out.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON audit result instead of Markdown/text.")
@@ -535,7 +542,10 @@ def main(argv: list[str] | None = None) -> int:
         qdoc = load_questions(args.questions_yaml)
         aud = json.loads(Path(args.studies_audit).read_text(encoding="utf-8")) if args.studies_audit else None
         val = validate_questions(qdoc, ledger, studies_audit=aud)
-        outline_md = compile_argument_outline(qdoc, ledger, studies_audit=aud, validation=val)
+        precs = retrieve_question_precedents(qdoc, args.rag_db, top_k=args.top_k) if args.rag_db else None
+        outline_md = compile_argument_outline(
+            qdoc, ledger, studies_audit=aud, validation=val, precedents_by_qid=precs
+        )
         if args.output:
             _write_text_creating_parents(args.output, outline_md)
         if args.as_json:

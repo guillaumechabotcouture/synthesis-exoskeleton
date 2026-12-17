@@ -1,6 +1,7 @@
 """Synthesis Exoskeleton — minimal, domain-agnostic core."""
 
 from exoskeleton.audit import (
+    audit_document_structure,
     audit_quarantine_compliance,
     audit_studies_registry,
     audit_study,
@@ -10,6 +11,7 @@ from exoskeleton.audit import (
     extract_parameter_health,
     is_claim_quarantined,
     is_study_quarantined,
+    parse_single_markdown_image,
 )
 from exoskeleton.bundle import audit_bundle_hygiene, build_inspectable_bundle, verify_bundle_manifest
 from exoskeleton.charts import (
@@ -59,6 +61,7 @@ from exoskeleton.questions import (
     VALID_ANSWER_STATUSES,
     compile_argument_outline,
     load_questions,
+    retrieve_question_precedents,
     validate_questions,
 )
 from exoskeleton.rag import HybridRAG, chunk_text, make_openai_embed_fn, normalize_ligatures
@@ -105,6 +108,7 @@ __all__ = [
     "VALID_ANSWER_STATUSES",
     "apply_patch_plan_to_ledger",
     "audit_bundle_hygiene",
+    "audit_document_structure",
     "audit_quarantine_compliance",
     "audit_studies_registry",
     "audit_study",
@@ -152,11 +156,13 @@ __all__ = [
     "merge_notes_yaml",
     "normalize_ligatures",
     "parse_codex_jsonl",
+    "parse_single_markdown_image",
     "plot_interval_comparison",
     "plot_observed_vs_predicted",
     "plot_study_scorecard",
     "publish_release",
     "resolve_final_patch_plan",
+    "retrieve_question_precedents",
     "run_blind_review_panel",
     "run_epistemic_plan",
     "run_hybrid_iteration",

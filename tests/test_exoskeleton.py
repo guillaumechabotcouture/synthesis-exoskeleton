@@ -2660,6 +2660,51 @@ def test_multi_llm_code_review_regressions_docx_audit_invariance_and_questions(t
     code_paras = [p for p in fdoc.paragraphs if "# not a heading" in p.text]
     assert code_paras and code_paras[0].runs[0].font.name == "Menlo"
 
+    # 6. Per-question corpus precedent retrieval via SQLite FTS5 (`exo outline --rag-db`)
+    import sqlite3
+    from exoskeleton.questions import retrieve_question_precedents
+
+    rag_db = tmp_path / "mini_corpus.sqlite"
+    con = sqlite3.connect(str(rag_db))
+    con.execute("CREATE TABLE papers (doc_id INTEGER PRIMARY KEY, year INT, first_author TEXT, journal TEXT, doi TEXT, pmid TEXT, title TEXT)")
+    con.execute("CREATE TABLE chunks (chunk_id INTEGER PRIMARY KEY, doc_id INTEGER, is_references INTEGER, text TEXT)")
+    con.execute("CREATE VIRTUAL TABLE chunks_fts USING fts5(embed_text)")
+    con.execute("INSERT INTO papers VALUES (1, 2024, 'Alvarez', 'J Grid', '10.1000/grid.1', '9990001', 'Regional microgrid storage dispatch under tight budgets')")
+    con.execute("INSERT INTO chunks VALUES (1, 1, 0, 'Regional microgrid storage dispatch under tight budgets outperforms peaking plants.')")
+    con.execute("INSERT INTO chunks_fts (rowid, embed_text) VALUES (1, 'Regional microgrid storage dispatch under tight budgets outperforms peaking plants.')")
+    con.commit()
+    con.close()
+
+    q_prec = tmp_path / "q_prec.yaml"
+    q_prec.write_text(
+        yaml.safe_dump(
+            {
+                "questions": [
+                    {
+                        "question_id": "Q1",
+                        "question": "Does microgrid storage dispatch beat peaking plants under tight budgets?",
+                        "known_before": "Grid utilities rely on legacy peaking plants.",
+                        "approach": "Compare dispatch budgets.",
+                        "still_unknown": "Field inverter wear.",
+                        "evidence_strong": ["F1", "C1"],
+                        "prior_precedents": ["Alvarez et al. (2024)"],
+                        "answer_status": "settled",
+                    }
+                ],
+                "supplement_ids": ["F2", "C2"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    qdoc_pr = load_questions(q_prec)
+    precs = retrieve_question_precedents(qdoc_pr, rag_db, top_k=3)
+    assert len(precs["Q1"]) == 1 and precs["Q1"][0]["first_author"] == "Alvarez"
+    out_prec = tmp_path / "OUTLINE_PREC.md"
+    assert cli_main(["outline", str(ldir), str(q_prec), "--rag-db", str(rag_db), "-o", str(out_prec)]) == 0
+    out_txt = out_prec.read_text(encoding="utf-8")
+    assert "Alvarez et al. (2024)" in out_txt
+    assert "Auto-Retrieved Corpus Precedents" in out_txt and "10.1000/grid.1" in out_txt
+
 
 
 
