@@ -8,6 +8,8 @@ references) and optional online verification against Crossref (DOIs) and NCBI Pu
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import os
 import re
@@ -18,6 +20,13 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
+
+_RW_CSV_URLS = (
+    "https://gitlab.com/crossref/retraction-watch-data/-/raw/main/retraction_watch.csv",
+    "https://api.labs.crossref.org/data/retractionwatch",
+)
+_RW_MAX_BYTES = 250 * 1024 * 1024  # 250 MB safety cap
+_RW_MEM_CACHE: dict[str, tuple[float, int, dict[str, dict[str, str]]]] = {}
 
 _REF_HEADING_RE = re.compile(
     r"^(#{1,4})\s+(.*\b(?:References|Sources|Bibliography)\b.*)$",
@@ -446,6 +455,177 @@ def _family_name_matches_lead(family_names: list[str], lead_segment: str, lead_s
     return False
 
 
+def _parse_rw_date_key(raw: str) -> tuple[int, int, int]:
+    """Parse common Retraction Watch date strings (`MM/DD/YYYY`, `YYYY-MM-DD`, ISO-8601 `T`) into a sortable tuple."""
+    s = re.split(r"[ T]", (raw or "").strip(), maxsplit=1)[0]
+    m_iso = re.fullmatch(r"(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m_iso:
+        return (int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3)))
+    m_us = re.fullmatch(r"(\d{1,2})[-/](\d{1,2})[-/](\d{4})", s)
+    if m_us:
+        return (int(m_us.group(3)), int(m_us.group(1)), int(m_us.group(2)))
+    m_yr = re.search(r"(19\d{2}|20\d{2})", s)
+    return (int(m_yr.group(1)), 0, 0) if m_yr else (0, 0, 0)
+
+
+def _rw_nature_rank(nature: str) -> int:
+    """Severity precedence for equal-date tie-breaking: Retraction > EOC > Reinstatement > Correction."""
+    low = (nature or "").strip().lower()
+    if "reinstat" in low:
+        return 1
+    if "retraction" in low:
+        return 3
+    if "expression of concern" in low:
+        return 2
+    return 0
+
+
+def _normalize_rw_doi(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    for pref in ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/", "http://dx.doi.org/", "doi:"):
+        if s.startswith(pref):
+            s = s[len(pref) :]
+    return _clean_doi(s).lower()
+
+
+def load_retraction_watch_csv(csv_text: str) -> dict[str, dict[str, str]]:
+    """Parse CrossRef Labs Retraction Watch CSV into a normalized-DOI lookup dict.
+
+    Multi-notice precedence rules:
+      - `Correction` (or other low-rank notice) NEVER clears a `Retraction` or `Expression of concern`.
+      - A chronologically newer `Reinstatement` supersedes an earlier `Retraction` / `Expression of concern`.
+      - On equal dates, higher severity wins (`Retraction` > `Expression of concern` > `Reinstatement`).
+    Raises `ValueError` if the CSV lacks the `OriginalPaperDOI` column.
+    """
+    clean_text = (csv_text or "").lstrip("\ufeff")
+    reader = csv.DictReader(io.StringIO(clean_text, newline=""))
+    fieldnames = [str(f).strip() for f in (reader.fieldnames or [])]
+    if "OriginalPaperDOI" not in fieldnames:
+        raise ValueError("Retraction Watch CSV missing required 'OriginalPaperDOI' column")
+
+    db: dict[str, dict[str, str]] = {}
+    meta: dict[str, tuple[tuple[int, int, int], int]] = {}  # doi -> (date_key, nature_rank)
+    for row in reader:
+        raw_doi = str(row.get("OriginalPaperDOI") or "").strip()
+        if not raw_doi or raw_doi.lower() in ("unavailable", "n/a", "none"):
+            continue
+        doi = _normalize_rw_doi(raw_doi)
+        if not doi or not doi.startswith("10."):
+            continue
+        nature = str(row.get("RetractionNature") or "").strip()
+        if not nature:
+            continue
+        date_str = str(row.get("RetractionDate") or "").strip()
+        dkey = _parse_rw_date_key(date_str)
+        nrank = _rw_nature_rank(nature)
+
+        if doi in db:
+            prev_dkey, prev_rank = meta[doi]
+            # Correction (rank 0) never overwrites Retraction/EOC/Reinstatement
+            if nrank == 0 and prev_rank > 0:
+                continue
+            # Only a strictly newer notice (or higher-rank notice on same/newer date) supersedes
+            if dkey < prev_dkey:
+                continue
+            if dkey == prev_dkey and nrank < prev_rank:
+                continue
+
+        db[doi] = {
+            "doi": doi,
+            "nature": nature,
+            "reason": str(row.get("Reason") or "").strip(),
+            "date": date_str,
+            "title": str(row.get("Title") or "").strip(),
+        }
+        meta[doi] = (dkey, nrank)
+    return db
+
+
+def fetch_retraction_watch_db(
+    cache_path: Path | str | None = None,
+    *,
+    mailto: str | None = None,
+    cache_max_age_hours: float = 24.0,
+    timeout_s: float = 60.0,
+    allow_download: bool = True,
+) -> tuple[str, dict[str, dict[str, str]]]:
+    """Load CrossRef Labs Retraction Watch database from local cache or download if stale."""
+    cp = Path(cache_path) if cache_path is not None else (Path.home() / ".cache" / "synthesis-exoskeleton" / "retraction_watch.csv")
+    cache_key = str(cp.resolve())
+    now = time.time()
+
+    def _load_disk_cached() -> dict[str, dict[str, str]] | None:
+        if not cp.is_file():
+            return None
+        try:
+            st = cp.stat()
+            mem = _RW_MEM_CACHE.get(cache_key)
+            if mem is not None and mem[0] == st.st_mtime and mem[1] == st.st_size:
+                return mem[2]
+            db = load_retraction_watch_csv(cp.read_text(encoding="utf-8", errors="replace"))
+            _RW_MEM_CACHE[cache_key] = (st.st_mtime, st.st_size, db)
+            return db
+        except Exception:
+            return None
+
+    if cp.is_file():
+        st = cp.stat()
+        age_h = (now - st.st_mtime) / 3600.0
+        if age_h < cache_max_age_hours or not allow_download:
+            db = _load_disk_cached()
+            if db is not None:
+                return "ok", db
+            if not allow_download:
+                return "unavailable", {}
+
+    if not allow_download:
+        return "offline_no_cache", {}
+
+    ua_mail = mailto.strip() if (mailto and mailto.strip()) else "noreply@example.org"
+    for base_url in _RW_CSV_URLS:
+        url = base_url
+        if "crossref.org" in base_url:
+            url = f"{base_url}?mailto={urllib.parse.quote(ua_mail)}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": f"synthesis-exoskeleton/1.3 (mailto:{ua_mail})"},
+        )
+        try:
+            chunks: list[bytes] = []
+            total = 0
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if getattr(resp, "status", 200) != 200:
+                    continue
+                while True:
+                    buf = resp.read(1024 * 256)
+                    if not buf:
+                        break
+                    total += len(buf)
+                    if total > _RW_MAX_BYTES:
+                        chunks = []
+                        break
+                    chunks.append(buf)
+            if not chunks:
+                continue
+            csv_text = b"".join(chunks).decode("utf-8", errors="replace")
+            db = load_retraction_watch_csv(csv_text)
+            cp.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cp.with_suffix(cp.suffix + ".tmp")
+            tmp.write_text(csv_text, encoding="utf-8")
+            os.replace(tmp, cp)
+            st = cp.stat()
+            _RW_MEM_CACHE[cache_key] = (st.st_mtime, st.st_size, db)
+            return "ok", db
+        except Exception:
+            continue
+
+    # Fall back to stale disk cache if valid rather than silently skipping
+    db = _load_disk_cached()
+    if db is not None:
+        return "ok", db
+    return "unavailable", {}
+
+
 def verify_markdown_references(
     md_text: str,
     *,
@@ -453,11 +633,16 @@ def verify_markdown_references(
     cache_path: Path | str | None = None,
     fetch_json: Callable[[str], dict[str, Any] | None] | None = None,
     timeout_s: float = 10.0,
+    check_retractions: bool = False,
+    retraction_watch_db: dict[str, dict[str, str]] | None = None,
+    retraction_watch_cache: Path | str | None = None,
+    mailto: str | None = None,
 ) -> dict[str, Any]:
-    """Deterministically lint numbered Markdown references offline and (optionally) against Crossref & PubMed."""
+    """Deterministically lint numbered Markdown references offline and (optionally) against Crossref, PubMed & Retraction Watch."""
     refs, heading_ranges, body_text = _parse_references_section(md_text)
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
+    skipped_checks: list[dict[str, Any]] = []
 
     # --- 1. Offline structural checks ---
     seen_indices: dict[int, int] = {}
@@ -533,6 +718,21 @@ def verify_markdown_references(
     # --- 2. Online Crossref (DOI) & NCBI PubMed (PMID) verification ---
     checked_dois = 0
     checked_pmids = 0
+    unverified_dois = 0
+    unverified_pmids = 0
+    total_dois = sum(1 for r in refs if r.get("doi"))
+    total_pmids = sum(1 for r in refs if r.get("pmid"))
+    if not online and (total_dois > 0 or total_pmids > 0):
+        unverified_dois = total_dois
+        unverified_pmids = total_pmids
+        skipped_checks.append(
+            {
+                "check": "online_doi_pmid_verification",
+                "reason": "offline_mode",
+                "unverified_dois": total_dois,
+                "unverified_pmids": total_pmids,
+            }
+        )
     if online and refs:
         cache_p = Path(cache_path) if cache_path is not None else None
         cache = _load_cache(cache_p)
@@ -599,6 +799,7 @@ def verify_markdown_references(
                 doi_status, payload = _cached_fetch_doi(doi)
                 msg = payload.get("message") if isinstance(payload, dict) else None
                 if doi_status == "transient":
+                    unverified_dois += 1
                     warnings.append(
                         {
                             "code": "doi_unreachable",
@@ -670,6 +871,7 @@ def verify_markdown_references(
                 result = payload.get("result") if isinstance(payload, dict) else None
                 rec = result.get(str(pmid)) if isinstance(result, dict) else None
                 if pmid_status == "transient":
+                    unverified_pmids += 1
                     warnings.append(
                         {
                             "code": "pmid_unreachable",
@@ -734,12 +936,104 @@ def verify_markdown_references(
 
         if cache_dirty:
             _save_cache(cache_p, cache)
+        if unverified_dois > 0:
+            skipped_checks.append(
+                {
+                    "check": "doi_online_lookup",
+                    "reason": "transient_network_or_rate_limit",
+                    "unverified_dois": unverified_dois,
+                }
+            )
+        if unverified_pmids > 0:
+            skipped_checks.append(
+                {
+                    "check": "pmid_online_lookup",
+                    "reason": "transient_network_or_rate_limit",
+                    "unverified_pmids": unverified_pmids,
+                }
+            )
+
+    # --- 3. Optional Retraction Watch check ---
+    checked_retractions = 0
+    if check_retractions and total_dois > 0:
+        rw_db: dict[str, dict[str, str]] | None = retraction_watch_db
+        rw_status = "ok"
+        if rw_db is None:
+            rw_status, rw_db = fetch_retraction_watch_db(
+                retraction_watch_cache,
+                mailto=mailto,
+                timeout_s=max(timeout_s, 30.0),
+                allow_download=online,
+            )
+        if rw_status != "ok" or rw_db is None:
+            skipped_checks.append(
+                {
+                    "check": "retraction_watch",
+                    "reason": rw_status,
+                    "unverified_dois": total_dois,
+                }
+            )
+            warnings.append(
+                {
+                    "code": "retraction_watch_unavailable",
+                    "message": f"Retraction Watch lookup skipped ({rw_status}); {total_dois} DOI(s) unchecked for retraction.",
+                }
+            )
+        else:
+            for r in refs:
+                doi = r.get("doi")
+                if not doi:
+                    continue
+                checked_retractions += 1
+                hit = rw_db.get(_normalize_rw_doi(doi))
+                if not hit:
+                    continue
+                nature = str(hit.get("nature") or "").strip()
+                nat_low = nature.lower()
+                if "reinstat" in nat_low:
+                    continue
+                if "retraction" in nat_low:
+                    errors.append(
+                        {
+                            "code": "doi_retracted",
+                            "ref_index": r["index"],
+                            "line_no": r["line_no"],
+                            "doi": doi,
+                            "nature": nature,
+                            "date": hit.get("date", ""),
+                            "reason": hit.get("reason", ""),
+                            "message": (
+                                f"Reference [{r['index']}]: DOI '{doi}' is flagged as {nature} "
+                                f"in Retraction Watch ({hit.get('date', 'unknown date')}: {hit.get('reason', 'no reason listed')})."
+                            ),
+                        }
+                    )
+                elif "expression of concern" in nat_low:
+                    warnings.append(
+                        {
+                            "code": "doi_expression_of_concern",
+                            "ref_index": r["index"],
+                            "line_no": r["line_no"],
+                            "doi": doi,
+                            "nature": nature,
+                            "date": hit.get("date", ""),
+                            "reason": hit.get("reason", ""),
+                            "message": (
+                                f"Reference [{r['index']}]: DOI '{doi}' has an {nature} "
+                                f"in Retraction Watch ({hit.get('date', 'unknown date')})."
+                            ),
+                        }
+                    )
 
     return {
         "ok": len(errors) == 0,
         "n_refs": len(refs),
         "checked_dois": checked_dois,
         "checked_pmids": checked_pmids,
+        "checked_retractions": checked_retractions,
+        "unverified_dois": unverified_dois,
+        "unverified_pmids": unverified_pmids,
+        "skipped_checks": skipped_checks,
         "errors": errors,
         "warnings": warnings,
     }

@@ -11,7 +11,7 @@ from exoskeleton.audit import (
     is_claim_quarantined,
     is_study_quarantined,
 )
-from exoskeleton.bundle import audit_bundle_hygiene, build_inspectable_bundle
+from exoskeleton.bundle import audit_bundle_hygiene, build_inspectable_bundle, verify_bundle_manifest
 from exoskeleton.charts import (
     generate_standard_charts,
     plot_interval_comparison,
@@ -19,6 +19,14 @@ from exoskeleton.charts import (
     plot_study_scorecard,
 )
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
+from exoskeleton.evals import (
+    EvalCase,
+    ExpectedBug,
+    get_builtin_eval_cases,
+    run_lens_eval_suite,
+    score_eval_case,
+    summarize_eval_scores,
+)
 from exoskeleton.iterate import (
     IterateConfig,
     IterateResult,
@@ -31,6 +39,7 @@ from exoskeleton.iterate import (
 )
 from exoskeleton.ledger import (
     classify_author_type,
+    compute_ledger_hashes,
     export_snapshot,
     load_ledger,
     summarize_review_provenance,
@@ -47,19 +56,24 @@ from exoskeleton.plan import (
 )
 from exoskeleton.publish import build_release_zip, compile_docx, compile_ir_blocks, publish_release
 from exoskeleton.rag import HybridRAG, chunk_text, make_openai_embed_fn, normalize_ligatures
-from exoskeleton.refs import verify_markdown_references
+from exoskeleton.refs import fetch_retraction_watch_db, load_retraction_watch_csv, verify_markdown_references
 from exoskeleton.review import (
+    NATO_REVIEWER_ALIASES,
     ORTHOGONAL_REVIEW_LENSES,
     PRIMED_REVIEW_LENSES,
     CriticResult,
     CriticSpec,
+    blind_review_panel,
+    build_concerns_matrix,
     build_critic_prompt,
+    build_meta_review_prompt,
     build_orthogonal_critic_specs,
     build_orthogonal_review_prompts,
     build_primed_review_prompt,
     extract_findings,
     extract_overall_reflection,
     extract_review_payload,
+    format_concerns_matrix_markdown,
     format_review_digest,
     merge_critiques_yaml,
     merge_notes_yaml,
@@ -70,9 +84,12 @@ from exoskeleton.review import (
 __all__ = [
     "CriticResult",
     "CriticSpec",
+    "EvalCase",
+    "ExpectedBug",
     "HybridRAG",
     "IterateConfig",
     "IterateResult",
+    "NATO_REVIEWER_ALIASES",
     "ORTHOGONAL_REVIEW_LENSES",
     "PRIMED_REVIEW_LENSES",
     "PlanConfig",
@@ -85,8 +102,11 @@ __all__ = [
     "audit_studies_registry",
     "audit_study",
     "audit_study_dir",
+    "blind_review_panel",
+    "build_concerns_matrix",
     "build_critic_prompt",
     "build_inspectable_bundle",
+    "build_meta_review_prompt",
     "build_orthogonal_critic_specs",
     "build_orthogonal_review_prompts",
     "build_plan_cli_command",
@@ -99,20 +119,25 @@ __all__ = [
     "collect_evidence_receipts",
     "compile_docx",
     "compile_ir_blocks",
+    "compute_ledger_hashes",
     "diff_snapshots",
     "export_snapshot",
     "extract_findings",
     "extract_overall_reflection",
     "extract_parameter_health",
     "extract_review_payload",
+    "fetch_retraction_watch_db",
     "find_dropped_receipts",
+    "format_concerns_matrix_markdown",
     "format_diff_markdown",
     "format_review_digest",
     "format_roadmap_markdown",
     "generate_standard_charts",
+    "get_builtin_eval_cases",
     "is_claim_quarantined",
     "is_study_quarantined",
     "load_ledger",
+    "load_retraction_watch_csv",
     "make_openai_embed_fn",
     "merge_critiques_yaml",
     "merge_notes_yaml",
@@ -126,8 +151,12 @@ __all__ = [
     "run_blind_review_panel",
     "run_epistemic_plan",
     "run_hybrid_iteration",
+    "run_lens_eval_suite",
+    "score_eval_case",
+    "summarize_eval_scores",
     "summarize_review_provenance",
     "validate_ledger",
     "validate_next_steps",
+    "verify_bundle_manifest",
     "verify_markdown_references",
 ]

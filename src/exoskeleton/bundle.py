@@ -19,6 +19,7 @@ Fail-closed hygiene rules strictly scrub/exclude:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shutil
@@ -908,12 +909,14 @@ def build_inspectable_bundle(
         encoding="utf-8",
     )
 
+    manifest_integrity = _compute_bundle_integrity(dst_root)
     manifest_obj = {
         "bundle_title": bundle_title,
         "bundle_version": version_label,
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "ai_readme_md": "AI_README.md",
         "reproduce_md": "REPRODUCE.md",
+        "integrity": manifest_integrity,
         "review_provenance": review_provenance,
         "quarantine_warnings": quarantine_warnings,
         "hygiene": {
@@ -987,4 +990,160 @@ def build_inspectable_bundle(
         "review_provenance": review_provenance,
         "quarantine_warnings": quarantine_warnings,
         "hygiene_ok": True,
+        "bundle_sha256": manifest_integrity["bundle_sha256"],
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 256)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _compute_bundle_integrity(bundle_root: Path) -> dict[str, Any]:
+    """Hash every regular file in `bundle_root` (excluding `MANIFEST.json`) and detect any symlinks."""
+    resolved_root = bundle_root.resolve()
+    files: dict[str, str] = {}
+    symlink_paths: list[str] = []
+    unreadable_paths: list[str] = []
+    for fp in sorted(bundle_root.rglob("*")):
+        rel = fp.relative_to(bundle_root).as_posix()
+        if fp.is_symlink():
+            symlink_paths.append(rel)
+            continue
+        if not fp.is_file():
+            continue
+        if rel == "MANIFEST.json":
+            continue
+        try:
+            if not fp.resolve(strict=True).is_relative_to(resolved_root):
+                symlink_paths.append(rel)
+                continue
+            files[rel] = _sha256_file(fp)
+        except OSError:
+            unreadable_paths.append(rel)
+    agg = "\n".join(f"{rel}:{digest}" for rel, digest in sorted(files.items())).encode("utf-8")
+    out: dict[str, Any] = {
+        "algorithm": "sha256",
+        "file_count": len(files),
+        "bundle_sha256": hashlib.sha256(agg).hexdigest(),
+        "files": files,
+    }
+    if symlink_paths:
+        out["symlink_paths"] = symlink_paths
+    if unreadable_paths:
+        out["unreadable_paths"] = unreadable_paths
+    return out
+
+
+def verify_bundle_manifest(bundle_dir: Path | str) -> dict[str, Any]:
+    """Verify every file on disk inside `bundle_dir` matches the frozen SHA-256 digests in `MANIFEST.json`."""
+    raw_root = Path(bundle_dir)
+    if raw_root.is_symlink() or not raw_root.is_dir():
+        return {
+            "ok": False,
+            "checked_files": 0,
+            "modified_files": [],
+            "missing_files": [],
+            "extra_files": [],
+            "bundle_sha256_ok": False,
+            "errors": [f"Bundle root is missing or a symlink: {bundle_dir}"],
+        }
+    root = raw_root.resolve()
+    manifest_p = root / "MANIFEST.json"
+    if manifest_p.is_symlink():
+        return {
+            "ok": False,
+            "checked_files": 0,
+            "modified_files": [],
+            "missing_files": [],
+            "extra_files": [],
+            "bundle_sha256_ok": False,
+            "errors": ["MANIFEST.json must not be a symlink"],
+        }
+    if not manifest_p.is_file():
+        return {
+            "ok": False,
+            "checked_files": 0,
+            "modified_files": [],
+            "missing_files": ["MANIFEST.json"],
+            "extra_files": [],
+            "bundle_sha256_ok": False,
+            "errors": ["MANIFEST.json not found"],
+        }
+    try:
+        manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "checked_files": 0,
+            "modified_files": [],
+            "missing_files": [],
+            "extra_files": [],
+            "bundle_sha256_ok": False,
+            "errors": [f"MANIFEST.json unreadable: {exc}"],
+        }
+    integrity = manifest.get("integrity")
+    if not isinstance(integrity, dict) or not isinstance(integrity.get("files"), dict):
+        return {
+            "ok": False,
+            "checked_files": 0,
+            "modified_files": [],
+            "missing_files": [],
+            "extra_files": [],
+            "bundle_sha256_ok": False,
+            "errors": ["MANIFEST.json has no SHA-256 integrity manifest block"],
+        }
+
+    errors: list[str] = []
+    if integrity.get("algorithm") != "sha256":
+        errors.append(f"Unsupported or missing integrity algorithm: {integrity.get('algorithm')!r}")
+
+    expected: dict[str, str] = {}
+    for raw_k, raw_v in integrity["files"].items():
+        k = str(raw_k)
+        if not k or k.startswith("/") or "\\" in k or ".." in Path(k).parts:
+            errors.append(f"Invalid manifest path entry: {k!r}")
+            continue
+        expected[k] = str(raw_v)
+
+    declared_count = integrity.get("file_count")
+    if declared_count is not None and declared_count != len(integrity["files"]):
+        errors.append(f"Manifest file_count ({declared_count}) does not match files map ({len(integrity['files'])})")
+
+    actual_info = _compute_bundle_integrity(root)
+    actual: dict[str, str] = actual_info["files"]
+    for sp in actual_info.get("symlink_paths", []):
+        errors.append(f"Forbidden symlink or root escape inside bundle: {sp}")
+    for up in actual_info.get("unreadable_paths", []):
+        errors.append(f"Unreadable file inside bundle: {up}")
+
+    missing_files = sorted(k for k in expected if k not in actual)
+    extra_files = sorted(k for k in actual if k not in expected)
+    modified_files = sorted(k for k in expected if k in actual and actual[k] != expected[k])
+    expected_root_hash = str(integrity.get("bundle_sha256") or "")
+    bundle_sha256_ok = bool(expected_root_hash) and (actual_info["bundle_sha256"] == expected_root_hash)
+
+    for p in missing_files:
+        errors.append(f"Missing file: {p}")
+    for p in modified_files:
+        errors.append(f"Modified file (SHA-256 drift): {p}")
+    for p in extra_files:
+        errors.append(f"Unexpected extra file: {p}")
+    if not bundle_sha256_ok and not errors:
+        errors.append("Aggregate bundle_sha256 mismatch")
+
+    return {
+        "ok": len(errors) == 0 and bundle_sha256_ok,
+        "checked_files": len(expected),
+        "modified_files": modified_files,
+        "missing_files": missing_files,
+        "extra_files": extra_files,
+        "bundle_sha256_ok": bundle_sha256_ok,
+        "errors": errors,
     }

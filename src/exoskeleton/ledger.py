@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import hashlib
+import json
 import math
 import re
 from pathlib import Path
@@ -328,18 +330,59 @@ def validate_ledger(ledger: dict[str, dict[str, dict[str, Any]]]) -> list[str]:
     return errors
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def compute_ledger_hashes(ledger_dir: Path | str) -> dict[str, Any]:
+    """Compute per-file and aggregate SHA-256 digests over all YAML files in `ledger_dir`."""
+    root = Path(ledger_dir)
+    if not root.is_dir():
+        raise FileNotFoundError(f"Ledger directory does not exist: {root}")
+    files: dict[str, str] = {}
+    for p in sorted(root.iterdir()):
+        if p.is_file() and p.suffix.lower() in (".yaml", ".yml"):
+            files[p.name] = _sha256_bytes(p.read_bytes())
+    agg_payload = "\n".join(f"{name}:{digest}" for name, digest in sorted(files.items())).encode("utf-8")
+    return {
+        "algorithm": "sha256",
+        "files": files,
+        "ledger_sha256": _sha256_bytes(agg_payload),
+    }
+
+
 def export_snapshot(
     ledger: dict[str, dict[str, dict[str, Any]]],
     studies_audit: dict[str, Any] | None = None,
+    *,
+    ledger_dir: Path | str | None = None,
+    studies_audit_path: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Produce a normalized, deep-copied, JSON-serializable snapshot for deterministic diffing."""
-    snap = {
-        "counts": {k: len(v) for k, v in ledger.items()},
-        "facts": copy.deepcopy(ledger.get("facts", {})),
-        "studies": copy.deepcopy(ledger.get("studies", {})),
-        "claims": copy.deepcopy(ledger.get("claims", {})),
-        "critiques": copy.deepcopy(ledger.get("critiques", {})),
-        "notes": copy.deepcopy(ledger.get("notes", {})),
-        "studies_audit": copy.deepcopy(studies_audit or {}),
+    """Produce a normalized, deep-copied, JSON-serializable snapshot with SHA-256 integrity hashes."""
+    core = _normalize_json_scalars(
+        {
+            "counts": {k: len(v) for k, v in ledger.items()},
+            "facts": copy.deepcopy(ledger.get("facts", {})),
+            "studies": copy.deepcopy(ledger.get("studies", {})),
+            "claims": copy.deepcopy(ledger.get("claims", {})),
+            "critiques": copy.deepcopy(ledger.get("critiques", {})),
+            "notes": copy.deepcopy(ledger.get("notes", {})),
+            "studies_audit": copy.deepcopy(studies_audit or {}),
+        }
+    )
+    canonical_bytes = json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    integrity: dict[str, Any] = {
+        "algorithm": "sha256",
+        "snapshot_sha256": _sha256_bytes(canonical_bytes),
     }
-    return _normalize_json_scalars(snap)
+    if ledger_dir is not None:
+        lh = compute_ledger_hashes(ledger_dir)
+        integrity["ledger_sha256"] = lh["ledger_sha256"]
+        integrity["ledger_files_sha256"] = lh["files"]
+    if studies_audit_path is not None:
+        sap = Path(studies_audit_path)
+        if not sap.is_file():
+            raise FileNotFoundError(f"studies_audit_path does not exist: {sap}")
+        integrity["studies_audit_sha256"] = _sha256_bytes(sap.read_bytes())
+    core["integrity"] = integrity
+    return core

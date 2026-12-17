@@ -1192,6 +1192,22 @@ def audit_study_dir(study_dir: Path | str, study_id: str | None = None) -> dict[
     if study_admission is not None:
         admission_probe["study_admission"] = study_admission
 
+    skipped_checks: list[dict[str, str]] = []
+    if not meta:
+        skipped_checks.append({"check": "run_metadata", "reason": "v3_run_meta.json missing or unreadable"})
+    if not seal:
+        skipped_checks.append({"check": "holdout_seal", "reason": "holdout_seal_audit.json missing or unreadable"})
+    if holdout_wape is None:
+        skipped_checks.append({"check": "holdout_wape", "reason": "holdout_wape not present in governance or verify report"})
+    if not scen.get("exists"):
+        skipped_checks.append({"check": "scenarios_csv_integrity", "reason": "scenarios.csv missing"})
+    if not param_health.get("calibration_exists"):
+        skipped_checks.append({"check": "calibration_convergence", "reason": "calibration.json missing or unreadable"})
+    elif posterior_rhat is None or posterior_ess is None:
+        skipped_checks.append({"check": "mcmc_rhat_ess", "reason": "rhat/ess diagnostics not present in calibration or governance"})
+    if not param_health.get("engine_exists"):
+        skipped_checks.append({"check": "engine_burnin_scan", "reason": "model/engine.py not found"})
+
     return {
         "study_id": study_id or root.name,
         "exists": True,
@@ -1209,6 +1225,7 @@ def audit_study_dir(study_dir: Path | str, study_id: str | None = None) -> dict[
         "seal_status": seal.get("seal_status"),
         "scenarios": scen,
         "parameter_health": param_health,
+        "skipped_checks": skipped_checks,
         "errors": errors,
     }
 

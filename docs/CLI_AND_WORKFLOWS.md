@@ -1,6 +1,6 @@
 # CLI Reference, Workflows & Troubleshooting
 
-Complete command reference, end-to-end living-synthesis playbook, Python API quick reference, and operational best practices for `synthesis-exoskeleton v1.2.0`.
+Complete command reference, end-to-end living-synthesis playbook, Python API quick reference, and operational best practices for `synthesis-exoskeleton v1.3.0`.
 
 ---
 
@@ -190,10 +190,17 @@ exoskeleton docx <brief.md> [-o <brief.docx>]
 ```
 
 ### `exoskeleton verify-refs` (`exo verify-refs`)
-Deterministically lints numbered references under `References`/`Sources`/`Bibliography` headings: checks duplicate or gapped indices, heading count-range mismatches (e.g. `([1]–[38])`), dangling inline `[N]` body citations, unused references (warnings), and — when online — verifies DOIs against Crossref (404, author surname, and title keywords) and PMIDs against NCBI PubMed E-utilities (404 and author/title match) with optional JSON caching. Exits `0` on `PASS` and `1` on `FAIL`.
+Deterministically lints numbered references under `References`/`Sources`/`Bibliography` headings: checks duplicate or gapped indices, heading count-range mismatches (e.g. `([1]–[38])`), dangling inline `[N]` body citations, unused references (warnings), explicit `skipped_checks` reporting (so offline or rate-limited skips never silently pass), and — when online — verifies DOIs against Crossref (with `doi.org` CSL-JSON fallback), PMIDs against NCBI PubMed E-utilities, and optionally retractions/expressions-of-concern via CrossRef's Retraction Watch CSV (`--check-retractions`, respecting chronologically later reinstatements). Exits `0` on `PASS` and `1` on `FAIL`.
 
 ```bash
-exo verify-refs <brief.md> [--offline] [--cache <refs_cache.json>] [--json]
+exo verify-refs <brief.md> [--offline] [--cache <refs_cache.json>] [--check-retractions] [--rw-cache <retraction_watch.csv>] [--json]
+```
+
+### `exoskeleton verify-bundle` (`exo verify-bundle`)
+Verifies that every file on disk inside a built inspectable bundle matches the frozen SHA-256 digests recorded in `MANIFEST.json` (`integrity.files` and `integrity.bundle_sha256`), failing loudly on any 1-byte modification, missing file, or unexpected untracked extra file.
+
+```bash
+exo verify-bundle <bundle_dir> [--json]
 ```
 
 ---

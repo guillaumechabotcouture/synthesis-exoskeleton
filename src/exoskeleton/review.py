@@ -18,6 +18,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
 import re
 import subprocess
 import tempfile
@@ -96,8 +97,11 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, Any]] = {
             "or mismatched denominators between treated pools and billed costs.\n"
             "4. Causal attribution vs. prior or observation-process / reporting-layer misses (check whether a model "
             "absorbs reporting shocks or baseline drift into an intervention mechanism).\n"
-            "5. Open-ended red-flag hunting: report any unexpected bug, identifiability pathology, or fragile assumption "
-            "you uncover even if it falls outside items 1-4."
+            "5. Complement / outcome-orientation & unit-conversion traps: verify raw data columns against the code "
+            "estimand (e.g., survival/success counts plugged directly into failure/mortality ORs produce reciprocal "
+            "effects) and watch for silent parameter clipping or ~7x/30x/365x time-unit mismatches.\n"
+            "6. Open-ended red-flag hunting: report any unexpected bug, identifiability pathology, or fragile assumption "
+            "you uncover even if it falls outside items 1-5."
         ),
     },
     "executive_quarantine": {
@@ -140,8 +144,10 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, Any]] = {
             "Treat the leads below as starting points — NOT a rigid checklist — and prioritize high-leverage "
             "patterns that only become visible when comparing sibling studies side by side:\n"
             "1. Cross-study contradictions & sibling physics anomalies: compare parameterizations, baseline rates, "
-            "horizon/denominator conventions, and `parameter_health` telemetry across studies to expose single-study "
-            "anomalies or >3x policy/ICER divergences that look innocuous in isolation.\n"
+            "horizon/denominator conventions, discount rates, and `parameter_health` telemetry across studies to expose "
+            "single-study anomalies or >3x policy/ICER divergences (including ~7x/30x/365x unit confusion) that look "
+            "innocuous in isolation; also verify every registered study is explicitly accounted for (never silently "
+            "dropped because of an opposing sign or minor lint failure).\n"
             "2. Epistemic triage of next steps: sharply separate questions that are *in-silico modelable now* "
             "(inputs bounded by primary data; gap is dynamics, budget coupling, or fixable code) from *empirical "
             "field-data gaps* (identifiability walls or missing local measurements that no simulation can settle).\n"
@@ -174,9 +180,11 @@ PRIMED_REVIEW_LENSES: dict[str, dict[str, Any]] = {
             "3. Verify external reality & corpus boundaries via live literature/data search: check cited trials, "
             "surveillance counts, unit prices, authors/DOIs, and recent counter-evidence against primary sources; "
             "explicitly ask whether a striking 'literature gap' is merely an artifact of corpus scope.\n"
-            "4. Check headline-to-receipt arithmetic & units: recompute ratios, sums, and unit conventions "
-            "(relative % vs. percentage points, annual vs. cumulative, cash vs. economic cost, public vs. total) "
-            "directly against raw study outputs and cross-check executive headlines against body chapters & appendices.\n"
+            "4. Check headline-to-receipt arithmetic, units & post-DOI claim grounding: even when DOIs/PMIDs are valid, "
+            "check for denominator shifts (subgroup stat cited as all-comer), trial-identity swaps, cross-paper "
+            "statistical conflation, estimand slippage, qualifier omissions ('only when paired with X'), direction "
+            "reversals, secondary-source overreach (editorial/review cited as a primary RCT), and unit switches "
+            "(relative % vs. percentage points, annual vs. cumulative, cash vs. economic cost) against raw receipts.\n"
             "5. Open-ended skepticism: surface any factual error, silent drift, misnumbered reference, or "
             "overstated novelty claim you uncover, even outside items 1-4."
         ),
@@ -280,11 +288,18 @@ def build_primed_review_prompt(
             "`REPRODUCE.md`, and `synthesis/` before diving into individual `studies/<study_id>/` directories.",
         ]
 
-    if extra_instructions.strip():
-        sections += ["", "## Additional Focus", extra_instructions.strip()]
+    extra_clean = (extra_instructions or "").strip()
+    if extra_clean:
+        sections += ["", "## Additional Focus", extra_clean]
 
     if structured_json:
         sections += [
+            "",
+            "Severity calibration: reserve `pivotal` strictly for evidence-backed defects that would "
+            "materially flip or invalidate a policy decision, numeric magnitude, or admission tier. "
+            "Route broader strategic reframings, out-of-scope omissions, or future research suggestions "
+            "to `gaps_and_questions` (or `non_pivotal`), and return `findings: []` when the provided "
+            "evidence is genuinely clean.",
             "",
             "Return ONLY a JSON object inside a ```json fenced block with schema:",
             '{ "overall_reflection": "...", "findings": [{"severity": "pivotal"|"non_pivotal", '
@@ -300,8 +315,10 @@ def build_primed_review_prompt(
             "## Reporting Guidance (Open-Ended, Non-Caging)",
             "- Lead with your highest-impact unexpected catches or structural reflections.",
             "- Ground every concrete defect in an exact file path, line/table reference, metric, or ID (`evidence_basis`).",
-            "- Distinguish `pivotal` (changes a decision, ranking, or confidence tier) from `non_pivotal` issues, "
-            "and separate concrete fixes from open empirical/modeling questions.",
+            "- Severity calibration: reserve `pivotal` strictly for evidence-backed defects that would materially "
+            "flip or invalidate a policy decision, numeric magnitude, or admission tier. Put broader strategic "
+            "reframings, out-of-scope omissions, or future research suggestions in `gaps_and_questions` (or `non_pivotal`), "
+            "and return `findings: []` when the provided evidence is genuinely clean.",
         ]
 
     if context_text.strip():
@@ -855,9 +872,306 @@ def merge_notes_yaml(
     return _atomic_ratchet_merge(Path(notes_path), "notes", "note_id", items)
 
 
-def format_review_digest(panel_results: Sequence[CriticResult]) -> str:
+NATO_REVIEWER_ALIASES: tuple[str, ...] = (
+    "alfa",
+    "bravo",
+    "charlie",
+    "delta",
+    "echo",
+    "foxtrot",
+    "golf",
+    "hotel",
+    "india",
+    "juliet",
+    "kilo",
+    "lima",
+)
+
+_CONCERN_STOPWORDS = frozenset(
+    {
+        "about", "after", "against", "also", "been", "being", "between", "both",
+        "claim", "claims", "could", "does", "draft", "from", "have", "into",
+        "model", "models", "more", "must", "only", "other", "over", "report",
+        "should", "study", "studies", "than", "that", "their", "them", "these",
+        "this", "those", "under", "using", "very", "what", "when", "where",
+        "which", "while", "with", "without", "would",
+    }
+)
+
+
+def _nato_alias(index: int) -> str:
+    if index < len(NATO_REVIEWER_ALIASES):
+        return NATO_REVIEWER_ALIASES[index]
+    return f"reviewer_{index + 1}"
+
+
+def _serialize_review_entry(label: str, res: CriticResult) -> dict[str, Any]:
+    clean_findings: list[dict[str, Any]] = []
+    for f in res.findings:
+        clean_findings.append(
+            {
+                "severity": f.get("severity"),
+                "targets": _normalize_targets(f.get("targets")),
+                "summary": f.get("summary"),
+                "evidence_basis": f.get("evidence_basis", ""),
+                "suggested_fix": f.get("suggested_fix", ""),
+                **({"link_ref": f["link_ref"]} if f.get("link_ref") else {}),
+            }
+        )
+    return {
+        "reviewer": label,
+        "ok": res.ok,
+        "overall_reflection": res.overall_reflection,
+        "findings": clean_findings,
+        "gaps_and_questions": [
+            {
+                "kind": g.get("kind"),
+                "targets": _normalize_targets(g.get("targets")),
+                "text": g.get("text"),
+                "why_it_matters": g.get("why_it_matters", ""),
+            }
+            for g in res.gaps_and_questions
+        ],
+    }
+
+
+def blind_review_panel(
+    panel_results: Sequence[CriticResult],
+    *,
+    shuffle_seed: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]]]:
+    """Strip provider/model/critic names and relabel reviewers with neutral NATO phonetic aliases.
+
+    Returns `(blinded_reviews, alias_map)` where `alias_map[alias]` records the original
+    critic name, provider, model, and role for post-synthesis unblinding.
+    """
+    indices = list(range(len(panel_results)))
+    if shuffle_seed is not None:
+        random.Random(shuffle_seed).shuffle(indices)
+
+    blinded: list[dict[str, Any]] = []
+    alias_map: dict[str, dict[str, str]] = {}
+    for pos, orig_idx in enumerate(indices):
+        res = panel_results[orig_idx]
+        alias = _nato_alias(pos)
+        alias_map[alias] = {
+            "name": res.critic.name,
+            "provider": res.critic.provider,
+            "model": str(res.critic.model or ""),
+            "role": res.critic.role,
+        }
+        blinded.append(_serialize_review_entry(alias, res))
+    return blinded, alias_map
+
+
+def build_meta_review_prompt(
+    panel_results: Sequence[CriticResult],
+    *,
+    blind: bool = True,
+    shuffle_seed: int | None = None,
+) -> tuple[str, dict[str, dict[str, str]]]:
+    """Build a meta-synthesis prompt over multi-reviewer outputs (NATO-blinded by default).
+
+    Returns `(prompt_text, alias_map)`. Both `blind=True` and `blind=False` serialize identical
+    fields and honor `shuffle_seed` for strict A/B label-flip parity.
+    """
+    if blind:
+        entries, alias_map = blind_review_panel(panel_results, shuffle_seed=shuffle_seed)
+        reviewer_labels = [e["reviewer"] for e in entries]
+    else:
+        indices = list(range(len(panel_results)))
+        if shuffle_seed is not None:
+            random.Random(shuffle_seed).shuffle(indices)
+        entries = []
+        alias_map = {}
+        seen_labels: dict[str, int] = {}
+        for orig_idx in indices:
+            res = panel_results[orig_idx]
+            base_label = f"{res.critic.name} ({res.critic.provider}/{res.critic.model or 'default'})"
+            count = seen_labels.get(base_label, 0) + 1
+            seen_labels[base_label] = count
+            label = base_label if count == 1 else f"{base_label} #{count}"
+            alias_map[label] = {
+                "name": res.critic.name,
+                "provider": res.critic.provider,
+                "model": str(res.critic.model or ""),
+                "role": res.critic.role,
+            }
+            entries.append(_serialize_review_entry(label, res))
+        reviewer_labels = [e["reviewer"] for e in entries]
+
+    reviews_blob = json.dumps(entries, indent=2)
+    labels_json = ", ".join(f'"{lbl}": true/false' for lbl in reviewer_labels)
+    prompt = (
+        "You are an impartial scientific meta-reviewer synthesizing independent peer reviews.\n"
+        "Judge every finding strictly on the strength of its evidence, arithmetic, and code/source "
+        "receipts — NEVER by reviewer identity or stylistic confidence.\n\n"
+        "Tasks:\n"
+        "1. Merge duplicate concerns raised by multiple reviewers into single canonical items.\n"
+        "2. Preserve high-evidence catches raised by only ONE reviewer (a unique valid catch is "
+        "often the highest-value finding; do not wash it out by majority vote).\n"
+        "3. Reject unsupported or weak complaints with a brief evidence-based reason.\n\n"
+        "Return a concise meta-summary followed by ONE fenced ```json block with this exact schema:\n"
+        "```json\n"
+        "{\n"
+        '  "concerns_matrix": [\n'
+        "    {\n"
+        '      "concern": "Concise statement of the distinct issue",\n'
+        '      "severity": "pivotal" | "non_pivotal",\n'
+        '      "verdict": "retain" | "reject",\n'
+        f'      "reviewers": {{{labels_json}}},\n'
+        '      "rationale": "One-sentence evidence basis for verdict"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n"
+        "```\n\n"
+        f"=== INDEPENDENT REVIEWS ===\n{reviews_blob}\n"
+    )
+    return prompt, alias_map
+
+
+def _concern_tokens(finding: dict[str, Any]) -> set[str]:
+    text = f"{finding.get('summary', '')} {finding.get('evidence_basis', '')}".lower()
+    return {
+        t
+        for t in re.findall(r"[a-z0-9_]{3,}", text)
+        if t not in _CONCERN_STOPWORDS
+    }
+
+
+def build_concerns_matrix(
+    panel_results: Sequence[CriticResult],
+    *,
+    use_aliases: bool = False,
+    similarity_threshold: float = 0.32,
+) -> dict[str, Any]:
+    """Deterministically group findings across reviewers into a boolean `concerns × reviewers` matrix."""
+    labels: list[str] = []
+    reviewer_ok: dict[str, bool] = {}
+    alias_map: dict[str, dict[str, str]] = {}
+    seen_names: dict[str, int] = {}
+    for idx, res in enumerate(panel_results):
+        if use_aliases:
+            lbl = _nato_alias(idx)
+        else:
+            base = res.critic.name
+            cnt = seen_names.get(base, 0) + 1
+            seen_names[base] = cnt
+            lbl = base if cnt == 1 else f"{base}#{cnt}"
+        labels.append(lbl)
+        reviewer_ok[lbl] = bool(res.ok)
+        alias_map[lbl] = {
+            "name": res.critic.name,
+            "provider": res.critic.provider,
+            "model": str(res.critic.model or ""),
+            "role": res.critic.role,
+        }
+
+    clusters: list[dict[str, Any]] = []
+    for lbl, res in zip(labels, panel_results):
+        if not res.ok:
+            continue
+        for f in res.findings:
+            toks = _concern_tokens(f)
+            targets = set(_normalize_targets(f.get("targets")))
+            sev = _normalize_severity(f.get("severity"))
+            best_idx = -1
+            best_score = 0.0
+            for ci, cl in enumerate(clusters):
+                # Never collapse two distinct findings from the same reviewer into one row
+                if cl["reviewers"].get(lbl) is True:
+                    continue
+                if targets != {"general"} and cl["targets"] != {"general"} and not (targets & cl["targets"]):
+                    continue
+                union = toks | cl["tokens"]
+                if not union:
+                    continue
+                sim = len(toks & cl["tokens"]) / len(union)
+                if sim >= similarity_threshold and sim > best_score:
+                    best_score = sim
+                    best_idx = ci
+            if best_idx >= 0:
+                cl = clusters[best_idx]
+                cl["reviewers"][lbl] = True
+                cl["tokens"] |= toks
+                merged_targets = (cl["targets"] | targets) - {"general"}
+                cl["targets"] = merged_targets or {"general"}
+                if sev == "pivotal":
+                    cl["severity"] = "pivotal"
+            else:
+                rev_flags: dict[str, bool | None] = {
+                    r_lbl: (True if r_lbl == lbl else (False if reviewer_ok[r_lbl] else None))
+                    for r_lbl in labels
+                }
+                clusters.append(
+                    {
+                        "concern": str(f.get("summary") or "").strip(),
+                        "severity": sev,
+                        "targets": set(targets),
+                        "reviewers": rev_flags,
+                        "tokens": set(toks),
+                    }
+                )
+
+    rows: list[dict[str, Any]] = []
+    for cl in clusters:
+        n_flagged = sum(1 for v in cl["reviewers"].values() if v is True)
+        rows.append(
+            {
+                "concern": cl["concern"],
+                "severity": cl["severity"],
+                "targets": sorted(cl["targets"]),
+                "reviewers": cl["reviewers"],
+                "n_flagged": n_flagged,
+            }
+        )
+    rows.sort(key=lambda r: (0 if r["severity"] == "pivotal" else 1, -r["n_flagged"], r["concern"].lower()))
+    return {
+        "reviewers": labels,
+        "reviewer_ok": reviewer_ok,
+        "alias_map": alias_map,
+        "concerns": rows,
+    }
+
+
+def format_concerns_matrix_markdown(matrix: dict[str, Any]) -> str:
+    """Render a `build_concerns_matrix` dict as a compact Markdown table."""
+    reviewers = list(matrix.get("reviewers") or [])
+    concerns = list(matrix.get("concerns") or [])
+    if not concerns or not reviewers:
+        return ""
+    header = "| Concern | Severity | Targets | " + " | ".join(reviewers) + " |"
+    sep = "| --- | --- | --- | " + " | ".join(["---"] * len(reviewers)) + " |"
+    lines = [header, sep]
+    for row in concerns:
+        concern_txt = str(row["concern"]).replace("\n", " ").replace("|", "\\|")
+        if len(concern_txt) > 120:
+            concern_txt = concern_txt[:117] + "..."
+        tgts = ", ".join(row.get("targets") or ["general"]).replace("|", "\\|")
+        marks = []
+        for r in reviewers:
+            val = row["reviewers"].get(r)
+            marks.append("✓" if val is True else ("ERR" if val is None else "—"))
+        lines.append(f"| {concern_txt} | {row['severity']} | {tgts} | " + " | ".join(marks) + " |")
+    return "\n".join(lines)
+
+
+def format_review_digest(
+    panel_results: Sequence[CriticResult],
+    *,
+    include_concerns_matrix: bool = True,
+    blind_matrix: bool = False,
+) -> str:
     """Render a concise Markdown digest of independent multi-model critiques & open questions."""
     lines = ["# Independent Multi-Model Review Digest", ""]
+    if include_concerns_matrix and len(panel_results) >= 2:
+        matrix = build_concerns_matrix(panel_results, use_aliases=blind_matrix)
+        md_tbl = format_concerns_matrix_markdown(matrix)
+        if md_tbl:
+            lines.append("## Cross-Reviewer Concerns Matrix")
+            lines.append("")
+            lines.append(md_tbl)
+            lines.append("")
     for res in panel_results:
         mode = "web-enabled" if res.critic.allow_web else "closed-context"
         header = f"## {res.critic.name} (`{res.critic.provider}` · role: `{res.critic.role}` · {mode})"

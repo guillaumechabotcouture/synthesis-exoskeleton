@@ -20,13 +20,14 @@ BUNDLE_ZIP  ?= $(BUNDLE_DIR).zip
 PROMPTS_DIR ?= $(OUT_DIR)/review_prompts_$(VERSION)
 REFS_CACHE  ?= $(OUT_DIR)/refs_cache.json
 
-.PHONY: help audit validate verify-refs diff charts publish bundle review-prompts release
+.PHONY: help audit validate verify-refs verify-bundle diff charts publish bundle review-prompts release
 
 help:
 	@echo "Reproducible Synthesis DAG (VERSION=$(VERSION)):"
 	@echo "  make audit           - Audit all studies registered in $(LEDGER)/studies.yaml"
 	@echo "  make validate        - Validate $(LEDGER)/ schema and export $(SNAPSHOT)"
-	@echo "  make verify-refs     - Lint numbered references, DOIs (Crossref), and PMIDs (PubMed)"
+	@echo "  make verify-refs     - Lint numbered references, DOIs (Crossref), PMIDs (PubMed) & Retraction Watch"
+	@echo "  make verify-bundle   - Verify every file inside $(BUNDLE_DIR) matches its frozen SHA-256 MANIFEST"
 	@echo "  make diff PREV=...   - Show ledger & claim changes vs. a prior snapshot JSON"
 	@echo "  make charts          - Render 300-DPI standard + bespoke figures"
 	@echo "  make publish         - Compile Evidence Packets, check strict quarantine, build .docx"
@@ -41,7 +42,10 @@ validate:
 	$(EXO) validate $(LEDGER) --studies-audit $(AUDIT_JSON) --snapshot-out $(SNAPSHOT)
 
 verify-refs:
-	$(EXO) verify-refs $(BRIEF_MD) --cache $(REFS_CACHE)
+	$(EXO) verify-refs $(BRIEF_MD) --cache $(REFS_CACHE) --check-retractions --rw-cache $(OUT_DIR)/retraction_watch.csv
+
+verify-bundle:
+	$(EXO) verify-bundle $(BUNDLE_DIR)
 
 diff:
 	@test -n "$(PREV)" || (echo "Usage: make diff PREV=derived/snapshot_v0.json" && exit 1)

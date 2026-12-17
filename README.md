@@ -1,6 +1,6 @@
 # Synthesis Exoskeleton
 
-A minimal, domain-agnostic Python toolkit (`v1.2.0`) for **living scientific evidence synthesis, read-only multi-LLM forensic verification, epistemic triage of *in silico* vs. real-world experiments, and executive readout publishing** — built to pair cleanly above [`modeling-agentic`](https://github.com/guillaumechabotcouture/modeling-agentic) or any multi-study computational/empirical workflow.
+A minimal, domain-agnostic Python toolkit (`v1.3.0`) for **living scientific evidence synthesis, read-only multi-LLM forensic verification, epistemic triage of *in silico* vs. real-world experiments, and executive readout publishing** — built to pair cleanly above [`modeling-agentic`](https://github.com/guillaumechabotcouture/modeling-agentic) or any multi-study computational/empirical workflow.
 
 > **No-data repository:** This repository stores **reusable code, generic documentation, and purely synthetic tests only**. Project data, ledgers, raw studies, papers, RAG indices, and generated reports live strictly outside this repo (and are blocked by `.gitignore`).
 
@@ -13,10 +13,11 @@ Frontier LLMs are strong scientific reasoners, yet chaining AI summaries across 
 `synthesis-exoskeleton` applies a **"Simplest Is Best"** design: let frontier models reason, investigate, chart, and write freely while enforcing **four timeless deterministic invariants**:
 
 1. **Versioned YAML Ledger (`ledger.py`):** Minimal required fields (`facts.yaml`, `studies.yaml`, `claims.yaml`, `critiques.yaml`, `notes.yaml`) with referential integrity, finite CI ordering, and a hard block preventing `high_confidence` claims from resting on unresolved `pivotal` critiques.
-2. **Deterministic Audit, Reference Linter & Incremental RAG (`audit.py`, `refs.py`, `rag.py`):** Programmatically audits raw study outputs (`scenarios.csv` NaN/Inf/CrI checks, holdout seals, governance metrics, `parameter_health`, `check_numeric_invariance`), deterministically verifies numbered Markdown references/DOIs/PMIDs (`exo verify-refs`), and maintains a ligature-normalized SQLite FTS5 + optional SHA-256 cached dense RRF RAG index over local full-text corpora.
-3. **Empirically Validated Multi-LLM Verification & Epistemic Planning (`iterate.py`, `review.py`, `plan.py`):**
+2. **Deterministic Audit, Reference & Retraction Linter, Frozen Manifests & Incremental RAG (`audit.py`, `refs.py`, `bundle.py`, `rag.py`):** Programmatically audits raw study outputs (`scenarios.csv` NaN/Inf/CrI checks, holdout seals, governance metrics, `parameter_health`, `check_numeric_invariance`, explicit `skipped_checks` reporting so missing files or offline checks never silently pass), deterministically verifies numbered Markdown references/DOIs/PMIDs and optional Retraction Watch notices (`exo verify-refs --check-retractions`), freezes SHA-256 digests in snapshots and `MANIFEST.json` (`exo verify-bundle`), and maintains a ligature-normalized SQLite FTS5 + optional SHA-256 cached dense RRF RAG index over local full-text corpora.
+3. **Empirically Validated Multi-LLM Verification, Eval Harness & Epistemic Planning (`iterate.py`, `review.py`, `evals.py`, `plan.py`):**
    - **`exoskeleton iterate` (Hybrid C+D):** Cross-provider closed-context Triage → Parallel Read-Only Micro-Investigators + Wild-Card Code Bug Hunter → Structured Claim-Level YAML Patching with deterministic receipt-drop checks → Fresh Read-Only Anti-Failure-Funnel Gatekeeper.
-   - **`exoskeleton review` (`exo review`):** Independent fresh-context critics (`logic_auditor`, `quantitative_auditor`, `evidence_skeptic`, `contrarian`, live-web `literature_scout`) plus a **2-phase primed review workflow** — 4 orthogonal truth-surface lenses (`physics_say_do`, `cross_study_logic`, `executive_quarantine`, and live-web `claim_skeptic`, runnable together via `--orthogonal-suite`) followed by a post-freeze **`editorial_polish`** copy-edit & rendered-page pass — ratcheting findings into `critiques.yaml` and open questions into `notes.yaml`.
+   - **`exoskeleton review` (`exo review`):** Independent fresh-context critics (`logic_auditor`, `quantitative_auditor`, `evidence_skeptic`, `contrarian`, live-web `literature_scout`), NATO-blinded meta-review prompts + deterministic `Cross-Reviewer Concerns Matrix`, plus a **2-phase primed review workflow** — 4 orthogonal truth-surface lenses (`physics_say_do`, `cross_study_logic`, `executive_quarantine`, and live-web `claim_skeptic`, runnable together via `--orthogonal-suite`) followed by a post-freeze **`editorial_polish`** copy-edit & rendered-page pass — ratcheting findings into `critiques.yaml` and open questions into `notes.yaml`.
+   - **Injected-Bug + Clean-Control Eval Harness (`evals.py`):** 10 purely synthetic, domain-agnostic mini-bundles (7 defect cases + 2 embedded unscripted defects + 3 clean controls) for A/B testing prompt/lens changes on Recall, Clean-Control FPR, and Unscripted Catch Rate.
    - **`exoskeleton plan`:** 3-stage **Epistemic Planner → Live Public-Data Resolver → Cross-Family Skeptic** that converts modeling diagnostics (holdout failures, `parameter_health` anomalies, human critiques, structural sign-flips, EVPI, code bugs) into a triaged Research Action Roadmap separating **Existing Public-Data Lookups** (resolved live), **Modelable *In Silico* Experiments**, and **Non-Modelable Real-World Measurements** (`next_steps.yaml` + `RESEARCH_ROADMAP.md`).
 4. **Publishing, IR-Compiled Appendices, Runnable Bundles & Snapshot Diffs (`charts.py`, `publish.py`, `bundle.py`, `diff.py`):** Renders 300-DPI standard + bespoke LLM-authored figures, expands optional IR comment blocks (`<!-- EXO:BEGIN studies_table|claims_table|critiques_summary -->`) inside free-form Markdown briefs (`--brief-md`), packages standalone 4-Axis Evidence Packets + styled Word `.docx` + verified `.zip` bundles, builds hygiene-audited runnable AI-inspectable archives (`exo bundle` with `MANIFEST.json`, `AI_README.md`, `REPRODUCE.md`, and safe non-sealed study data), and emits concise snapshot diffs.
 
@@ -47,7 +48,7 @@ flowchart LR
 | **[Architecture & Epistemic Design](docs/ARCHITECTURE.md)** | Core design philosophy, dataflow, anti-failure-funnel guardrails, and recompute vs. re-simulate boundaries. |
 | **[Iterative Loop (`Hybrid C+D`)](docs/ITERATIVE_LOOP.md)** | Deep dive on `exoskeleton iterate`, anonymized empirical benchmark rationale, checkpointing, and Gatekeeper verification. |
 | **[Ledger, Audit & Chart Schemas](docs/SCHEMAS.md)** | Copy-pasteable YAML/JSON schemas for all 5 ledger files, `chart_specs.yaml`, `studies_audit.json`, and all validation rules. |
-| **[CLI Reference & Workflows](docs/CLI_AND_WORKFLOWS.md)** | Flag-by-flag reference for all 13 CLI commands, end-to-end living-synthesis playbook, Python API, and troubleshooting. |
+| **[CLI Reference & Workflows](docs/CLI_AND_WORKFLOWS.md)** | Flag-by-flag reference for all 14 CLI commands, end-to-end living-synthesis playbook, Python API, and troubleshooting. |
 | **[Literature Notes (2025–2026)](docs/LIT_REVIEW_2025_2026.md)** | Synthesis of 2025–2026 agentic evidence-synthesis literature (with vintage-LLM caveats). |
 | **[Original Architecture Plan](docs/PLAN.md)** | Historical design plan tracing `v0.1` through `v1.0.0`. |
 
@@ -141,11 +142,12 @@ synthesis-exoskeleton/
 │   └── PLAN.md                 # Original minimal architecture plan
 ├── src/exoskeleton/
 │   ├── ledger.py               # Minimal YAML ledger loader, validator & snapshot export
-│   ├── audit.py                # Deterministic study-output, CSV integrity, parameter health & numeric-invariance auditor
-│   ├── refs.py                 # Stdlib Markdown bibliography, Crossref DOI & PubMed PMID verifier
+│   ├── audit.py                # Deterministic study-output, CSV integrity, parameter health, skipped-checks & numeric-invariance auditor
+│   ├── refs.py                 # Stdlib Markdown bibliography, Crossref DOI, PubMed PMID & Retraction Watch verifier
+│   ├── evals.py                # Synthetic injected-bug + clean-control eval harness for review lenses
 │   ├── rag.py                  # Incremental ligature-normalized SQLite FTS5 + dense RRF RAG
 │   ├── iterate.py              # Hybrid C+D investigative loop (triage -> investigators -> patch -> gatekeeper)
-│   ├── review.py               # Fresh-context multi-LLM critic panel + enforced live web + ratchet merge
+│   ├── review.py               # Fresh-context multi-LLM critic panel, NATO blinding, concerns matrix & ratchet merge
 │   ├── plan.py                 # 3-stage epistemic triage: public-data lookups vs. in silico vs. real measurements
 │   ├── charts.py               # Reusable 300-DPI standard + custom figure runner
 │   ├── publish.py              # Master Brief, 4-Axis Evidence Packets, styled DOCX & ZIP

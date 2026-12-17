@@ -1963,11 +1963,252 @@ def test_verify_refs_edge_cases_no_cache_poisoning_subgroups_intervals_and_backt
     assert len(json.loads(cache_p.read_text(encoding="utf-8"))) == 3
 
 
+def test_retraction_watch_and_explicit_skipped_checks(tmp_path: Path) -> None:
+    """Retraction Watch flags retractions & expressions of concern, honors reinstatements, and reports skipped checks."""
+    from exoskeleton.refs import load_retraction_watch_csv
+
+    rw_csv = (
+        "\ufeffOriginalPaperDOI,RetractionNature,Reason,RetractionDate,Title\n"
+        "10.1000/bad.retracted,Retraction,+Falsification/Fabrication of Data,2024-03-15T00:00:00Z,Bad Paper\n"
+        "10.1000/bad.retracted,Correction,+Typo,2024-09-01T00:00:00Z,Bad Paper\n"
+        "10.1000/bad.retracted,Expression of Concern,+Audit,2024-03-15T00:00:00Z,Bad Paper\n"
+        "10.1000/eoc.notice,Expression of Concern,+Concerns/Issues About Data,06/01/2025,EOC Paper\n"
+        "10.1000/reinstated.1,Retraction,+Publisher Error,02/10/2023,Reinstated Paper\n"
+        "10.1000/reinstated.1,Reinstatement,+Error by Journal/Publisher,11/20/2024,Reinstated Paper\n"
+    )
+    rw_db = load_retraction_watch_csv(rw_csv)
+    # Later Correction & same-date EOC must NOT clear or downgrade Retraction!
+    assert rw_db["10.1000/bad.retracted"]["nature"] == "Retraction"
+    assert rw_db["10.1000/reinstated.1"]["nature"] == "Reinstatement"
+
+    # Corrupt/HTML cache without OriginalPaperDOI column must raise ValueError (never silently pass)
+    with pytest.raises(ValueError):
+        load_retraction_watch_csv("<html><body>503 Service Unavailable</body></html>")
+
+    md = (
+        "# Brief\n\n"
+        "See [1], [2], [3], [4].\n\n"
+        "## References\n"
+        "1. **Alpha A.** Bad paper. DOI: 10.1000/bad.retracted.\n"
+        "2. **Beta B.** EOC paper. DOI: 10.1000/eoc.notice.\n"
+        "3. **Gamma G.** Reinstated paper. DOI: 10.1000/reinstated.1.\n"
+        "4. **Delta D.** Clean paper. DOI: 10.1000/clean.ok.\n"
+    )
+    res = verify_markdown_references(
+        md,
+        online=False,
+        check_retractions=True,
+        retraction_watch_db=rw_db,
+    )
+    assert res["ok"] is False
+    assert res["checked_retractions"] == 4
+    err_codes = [(e["ref_index"], e["code"]) for e in res["errors"]]
+    warn_codes = [(w["ref_index"], w["code"]) for w in res["warnings"]]
+    assert (1, "doi_retracted") in err_codes
+    assert (2, "doi_expression_of_concern") in warn_codes
+    # Reinstated [3] and clean [4] produce zero retraction errors/warnings
+    assert all(idx not in (3, 4) for idx, _ in err_codes)
+    assert all(idx not in (3, 4) for idx, _ in warn_codes)
+    # Offline mode MUST explicitly report skipped online check (zero silent pass)
+    assert any(s["check"] == "online_doi_pmid_verification" for s in res["skipped_checks"])
+    assert res["unverified_dois"] == 4
+
+    # Unavailable Retraction Watch cache emits explicit skipped_check + warning
+    res_unavail = verify_markdown_references(
+        md,
+        online=False,
+        check_retractions=True,
+        retraction_watch_cache=tmp_path / "missing_rw.csv",
+    )
+    assert any(s["check"] == "retraction_watch" for s in res_unavail["skipped_checks"])
+    assert any(w["code"] == "retraction_watch_unavailable" for w in res_unavail["warnings"])
 
 
+def test_audit_skipped_checks_and_frozen_sha256_manifests(tmp_path: Path) -> None:
+    """audit_study_dir surfaces missing artifacts in skipped_checks; snapshots & bundles detect 1-byte SHA-256 drift."""
+    from exoskeleton.bundle import verify_bundle_manifest
+    from exoskeleton.ledger import compute_ledger_hashes
+
+    # Minimal study missing calibration.json and model/engine.py -> explicit skipped_checks
+    sdir = tmp_path / "sim-partial"
+    (sdir / "output").mkdir(parents=True)
+    (sdir / "output" / "scenarios.csv").write_text("scenario,metric,point,ci_low,ci_high\nbase,cost,10,8,12\n", encoding="utf-8")
+    aud = audit_study_dir(sdir, study_id="sim-partial")
+    skipped_names = {s["check"] for s in aud["skipped_checks"]}
+    assert "calibration_convergence" in skipped_names
+    assert "engine_burnin_scan" in skipped_names
+    assert "scenarios_csv_integrity" not in skipped_names
+
+    # Build a clean synthetic bundle and verify frozen SHA-256 MANIFEST integrity
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+    # Wire studies.yaml to our synthetic study
+    (ledger_dir / "studies.yaml").write_text(
+        yaml.safe_dump({"studies": [{"study_id": "sim-partial", "path": str(sdir), "wave": "w1", "status": "active"}]}),
+        encoding="utf-8",
+    )
+    lh = compute_ledger_hashes(ledger_dir)
+    assert len(lh["files"]) >= 5 and len(lh["ledger_sha256"]) == 64
+
+    snap = export_snapshot(load_ledger(ledger_dir), studies_audit={"sim-partial": aud}, ledger_dir=ledger_dir)
+    assert snap["integrity"]["ledger_sha256"] == lh["ledger_sha256"]
+    assert len(snap["integrity"]["snapshot_sha256"]) == 64
+
+    bundle_dir = tmp_path / "bundle_out"
+    res = build_inspectable_bundle(ledger_dir, bundle_dir, zip_output=False)
+    assert res["ok"] is True and len(res["bundle_sha256"]) == 64
+
+    # Fresh bundle passes 100%
+    v_ok = verify_bundle_manifest(bundle_dir)
+    assert v_ok["ok"] is True and v_ok["checked_files"] > 0 and v_ok["bundle_sha256_ok"] is True
+    assert cli_main(["verify-bundle", str(bundle_dir)]) == 0
+
+    # 1-byte mutation triggers immediate SHA-256 drift failure
+    target_file = bundle_dir / "REPRODUCE.md"
+    orig_bytes = target_file.read_bytes()
+    target_file.write_bytes(orig_bytes + b" ")
+    v_mod = verify_bundle_manifest(bundle_dir)
+    assert v_mod["ok"] is False
+    assert "REPRODUCE.md" in v_mod["modified_files"]
+    assert cli_main(["verify-bundle", str(bundle_dir)]) == 1
+    target_file.write_bytes(orig_bytes)
+
+    # Extra untracked file triggers failure
+    extra = bundle_dir / "sneaky_extra.txt"
+    extra.write_text("drift\n", encoding="utf-8")
+    v_extra = verify_bundle_manifest(bundle_dir)
+    assert v_extra["ok"] is False and "sneaky_extra.txt" in v_extra["extra_files"]
+    extra.unlink()
+
+    # Injected symlink triggers fail-closed rejection (never silently skipped!)
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("do not read\n", encoding="utf-8")
+    sym = bundle_dir / "sneaky_link.txt"
+    sym.symlink_to(outside)
+    v_sym = verify_bundle_manifest(bundle_dir)
+    assert v_sym["ok"] is False and any("symlink" in e.lower() for e in v_sym["errors"])
+    sym.unlink()
+
+    # Deleted file triggers failure
+    target_file.unlink()
+    v_miss = verify_bundle_manifest(bundle_dir)
+    assert v_miss["ok"] is False and "REPRODUCE.md" in v_miss["missing_files"]
 
 
+def test_nato_blinding_concerns_matrix_and_eval_harness_scoring() -> None:
+    """NATO blinding strips model names, concerns matrix merges consensus vs unique catches, eval harness scores recall/FPR."""
+    from exoskeleton.evals import get_builtin_eval_cases, run_lens_eval_suite
+    from exoskeleton.review import (
+        CriticResult,
+        blind_review_panel,
+        build_concerns_matrix,
+        build_meta_review_prompt,
+        format_concerns_matrix_markdown,
+    )
 
+    sp1 = CriticSpec(name="claude-auditor", provider="anthropic", model="claude-opus-4-6", role="physics_say_do")
+    sp2 = CriticSpec(name="codex-auditor", provider="openai", model="gpt-5.4", role="cross_study_logic")
+    r1 = CriticResult(
+        critic=sp1,
+        ok=True,
+        raw_text="",
+        findings=[
+            {
+                "critique_id": "CR-1",
+                "severity": "pivotal",
+                "targets": ["S2"],
+                "summary": "S2 divides annual cost by daily water savings without multiplying by 365.",
+                "evidence_basis": "summary.json uses m3_per_ha_per_day.",
+            },
+            {
+                "critique_id": "CR-2",
+                "severity": "non_pivotal",
+                "targets": ["S1"],
+                "summary": "S1 omits baseline soil moisture sensitivity check.",
+                "evidence_basis": "calibration.json",
+            },
+        ],
+    )
+    r2 = CriticResult(
+        critic=sp2,
+        ok=True,
+        raw_text="",
+        findings=[
+            {
+                "critique_id": "CR-3",
+                "severity": "pivotal",
+                "targets": ["S2"],
+                "summary": "S2 divides annual cost by daily water savings missing the 365x unit conversion.",
+                "evidence_basis": "m3_per_ha_per_day vs annual cost.",
+            }
+        ],
+    )
 
+    blinded, alias_map = blind_review_panel([r1, r2])
+    assert [b["reviewer"] for b in blinded] == ["alfa", "bravo"]
+    assert alias_map["alfa"]["provider"] == "anthropic" and alias_map["bravo"]["provider"] == "openai"
+
+    prompt_blind, _ = build_meta_review_prompt([r1, r2], blind=True)
+    assert "claude-opus-4-6" not in prompt_blind and "gpt-5.4" not in prompt_blind
+    assert '"alfa"' in prompt_blind and '"bravo"' in prompt_blind
+
+    mat = build_concerns_matrix([r1, r2], use_aliases=True)
+    # The two S2 365x findings should cluster into one consensus row (n_flagged=2), plus S1 unique row (n_flagged=1)
+    assert len(mat["concerns"]) == 2
+    assert mat["concerns"][0]["n_flagged"] == 2 and mat["concerns"][0]["severity"] == "pivotal"
+    assert mat["concerns"][1]["n_flagged"] == 1
+    md_tbl = format_concerns_matrix_markdown(mat)
+    assert "| alfa | bravo |" in md_tbl and "✓" in md_tbl
+
+    digest = format_review_digest([r1, r2], include_concerns_matrix=True)
+    assert "## Cross-Reviewer Concerns Matrix" in digest
+
+    # Failed critic renders ERR (never indistinguishable '—'), and same-reviewer findings never collapse
+    sp_err = CriticSpec(name="gemini-err", provider="gemini", role="claim_skeptic")
+    r_err = CriticResult(critic=sp_err, ok=False, raw_text="", findings=[], error="timeout")
+    mat_err = build_concerns_matrix([r1, r_err])
+    assert "| ERR |" in format_concerns_matrix_markdown(mat_err) or "ERR |" in format_concerns_matrix_markdown(mat_err)
+
+    # A/B parity: blind=True and blind=False both include gaps_and_questions
+    prompt_unblind, _ = build_meta_review_prompt([r1, r2], blind=False)
+    assert "gaps_and_questions" in prompt_blind and "gaps_and_questions" in prompt_unblind
+
+    # Deterministic offline test of builtin 10-case injected-bug + clean-control eval harness
+    cases = get_builtin_eval_cases()
+    assert len(cases) == 10
+    assert sum(1 for c in cases if c.is_clean_control) == 3
+    assert sum(1 for c in cases if not c.is_clean_control) == 7
+
+    seen_prompts: list[str] = []
+
+    def _mock_runner(spec: CriticSpec, prompt: str) -> str:
+        seen_prompts.append(prompt)
+        # Catch only the first case's scripted bug; stay clean on clean controls
+        if "bug_unbilled_pool" in spec.name:
+            return (
+                '```json\n{"overall_reflection": "Found mismatch.", "findings": ['
+                '{"severity": "pivotal", "targets": ["S1"], '
+                '"summary": "Applies benefit to all 1,200 feeders while billing only 300 metered feeders (4x mismatch).", '
+                '"evidence_basis": "reproduce.py", "suggested_fix": "Align denominators."}'
+                '], "gaps_and_questions": []}\n```'
+            )
+        return '```json\n{"overall_reflection": "Looks clean.", "findings": [], "gaps_and_questions": []}\n```'
+
+    summary = run_lens_eval_suite(cases=cases, runner=_mock_runner, max_workers=2)
+    assert summary["n_cases"] == 10 and summary["n_ok"] == 10
+    assert summary["caught_bugs"] == 1
+    assert summary["clean_ok_controls"] == 3 and summary["clean_pivotal_fpr"] == 0.0
+    assert summary["unscripted_bugs"] == 2
+    # Live prompt MUST request fenced JSON schema (structured_json=True)
+    assert all("```json" in p and '"findings"' in p for p in seen_prompts)
+
+    # Crashing clean controls must NOT report a fake 0.0 FPR!
+    def _broken_runner(_spec: CriticSpec, _prompt: str) -> str:
+        return "not json prose"
+
+    bad_sum = run_lens_eval_suite(cases=[c for c in cases if c.is_clean_control], runner=_broken_runner, max_workers=1)
+    assert bad_sum["clean_ok_controls"] == 0
+    assert bad_sum["clean_pivotal_fpr"] is None and bad_sum["clean_any_fpr"] is None
 
 

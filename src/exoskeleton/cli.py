@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from exoskeleton.audit import audit_studies_registry
-from exoskeleton.bundle import build_inspectable_bundle
+from exoskeleton.bundle import build_inspectable_bundle, verify_bundle_manifest
 from exoskeleton.charts import generate_standard_charts
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.iterate import IterateConfig, run_hybrid_iteration
@@ -178,12 +178,22 @@ def main(argv: list[str] | None = None) -> int:
 
     p_vr = sub.add_parser(
         "verify-refs",
-        help="Deterministically lint numbered Markdown references offline and (optionally) against Crossref & PubMed.",
+        help="Deterministically lint numbered Markdown references offline and (optionally) against Crossref, PubMed & Retraction Watch.",
     )
     p_vr.add_argument("md_path", help="Path to Markdown document containing a References/Sources/Bibliography section.")
     p_vr.add_argument("--offline", action="store_true", help="Skip live Crossref/PubMed network lookups (structural checks only).")
     p_vr.add_argument("--cache", help="Optional JSON cache path for Crossref/PubMed lookups.")
+    p_vr.add_argument("--check-retractions", action="store_true", help="Also check all DOIs against CrossRef Labs Retraction Watch CSV.")
+    p_vr.add_argument("--rw-cache", help="Optional local CSV cache path for Retraction Watch database.")
+    p_vr.add_argument("--mailto", help="Optional contact email for CrossRef polite pool / Retraction Watch download.")
     p_vr.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output instead of text summary.")
+
+    p_vb = sub.add_parser(
+        "verify-bundle",
+        help="Verify every file inside a built inspectable bundle matches its frozen SHA-256 MANIFEST.json digests.",
+    )
+    p_vb.add_argument("bundle_dir", help="Path to built bundle directory containing MANIFEST.json.")
+    p_vb.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output instead of text summary.")
 
     p_it = sub.add_parser(
         "iterate",
@@ -243,7 +253,15 @@ def main(argv: list[str] | None = None) -> int:
                 studies_aud = json.loads(Path(args.studies_audit).read_text(encoding="utf-8"))
             _write_text_creating_parents(
                 args.snapshot_out,
-                json.dumps(export_snapshot(ledger, studies_audit=studies_aud), indent=2),
+                json.dumps(
+                    export_snapshot(
+                        ledger,
+                        studies_audit=studies_aud,
+                        ledger_dir=args.ledger_dir,
+                        studies_audit_path=args.studies_audit,
+                    ),
+                    indent=2,
+                ),
             )
         return 0
 
@@ -462,20 +480,42 @@ def main(argv: list[str] | None = None) -> int:
             md_text,
             online=not bool(args.offline),
             cache_path=args.cache,
+            check_retractions=bool(args.check_retractions),
+            retraction_watch_cache=args.rw_cache,
+            mailto=args.mailto,
         )
         if args.as_json:
             print(json.dumps(res, indent=2))
         else:
             status = "PASS" if res["ok"] else "FAIL"
+            rw_seg = f" retractions_checked={res['checked_retractions']}" if args.check_retractions else ""
+            skip_seg = f" skipped={len(res['skipped_checks'])}" if res["skipped_checks"] else ""
             print(
                 f"[exoskeleton verify-refs] {status} — refs={res['n_refs']} "
-                f"dois={res['checked_dois']} pmids={res['checked_pmids']} "
-                f"errors={len(res['errors'])} warnings={len(res['warnings'])}"
+                f"dois={res['checked_dois']} pmids={res['checked_pmids']}{rw_seg} "
+                f"errors={len(res['errors'])} warnings={len(res['warnings'])}{skip_seg}"
             )
             for err in res["errors"]:
                 print(f"  ERROR [{err.get('code', 'error')}]: {err.get('message', '')}")
             for warn in res["warnings"]:
                 print(f"  WARN  [{warn.get('code', 'warn')}]: {warn.get('message', '')}")
+            for sk in res["skipped_checks"]:
+                print(f"  SKIP  [{sk.get('check', 'check')}]: {sk.get('reason', '')}")
+        return 0 if res["ok"] else 1
+
+    if args.command == "verify-bundle":
+        res = verify_bundle_manifest(args.bundle_dir)
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            status = "PASS" if res["ok"] else "FAIL"
+            print(
+                f"[exoskeleton verify-bundle] {status} — checked={res['checked_files']} "
+                f"modified={len(res['modified_files'])} missing={len(res['missing_files'])} "
+                f"extra={len(res['extra_files'])}"
+            )
+            for err in res["errors"]:
+                print(f"  ERROR: {err}")
         return 0 if res["ok"] else 1
 
     if args.command == "iterate":
