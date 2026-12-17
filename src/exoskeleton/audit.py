@@ -321,7 +321,21 @@ def _extract_interval(val: Any) -> tuple[float, float] | None:
     return None
 
 
-def _classify_burnin_value(val: Any) -> str | None:
+_BURNIN_DURATION_TOKENS = (
+    "step",
+    "year",
+    "nburn",
+    "iter",
+    "epoch",
+    "duration",
+    "period",
+    "horizon",
+    "length",
+    "cycles",
+)
+
+
+def _classify_burnin_value(val: Any, key_lower: str = "") -> str | None:
     """Classify a single burn-in / equilibrium / stationarity entry as passed | failed | logged | None."""
     if val is None or val == "" or val == {} or val == []:
         return None
@@ -330,7 +344,13 @@ def _classify_burnin_value(val: Any) -> str | None:
     if isinstance(val, (int, float)):
         if not math.isfinite(float(val)):
             return "failed"
-        return "failed" if float(val) <= 0 else "logged"
+        is_duration = (
+            key_lower in ("burnin", "burn_in", "spinup", "spin_up")
+            or any(tok in key_lower for tok in _BURNIN_DURATION_TOKENS)
+        )
+        if is_duration and float(val) <= 0:
+            return "failed"
+        return "logged"
     if isinstance(val, str):
         s = val.strip().lower()
         if s in ("fail", "failed", "false", "error", "diverged", "non_stationary", "not_converged"):
@@ -414,7 +434,7 @@ def _inspect_burnin_metadata(cal: dict[str, Any]) -> tuple[bool, str | None]:
                 matched = True
 
             if matched:
-                st = _classify_burnin_value(v)
+                st = _classify_burnin_value(v, key_lower=kl)
                 if st is not None:
                     statuses.append(st)
             if isinstance(v, dict):

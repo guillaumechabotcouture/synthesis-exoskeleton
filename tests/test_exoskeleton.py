@@ -1567,6 +1567,32 @@ def test_audit_blockers_burnin_fail_metrics_keys_zero_median_and_pivotal_parsing
     assert res2["study_admission"] == "pivotal_blocked"
     assert res2["quarantined"] is True
 
+    # Zero/negative equilibrium drift inside a passing burnin_check must stay "passed", NOT "failed"
+    (st / "output" / "calibration.json").write_text(
+        json.dumps(
+            {
+                "burnin_check": {
+                    "passed": True,
+                    "equilibrium_drift": 0.0,
+                    "steady_state_diff": -1e-5,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    res3 = audit_study_dir(st, study_id="sim-edge")
+    assert res3["parameter_health"]["burnin_check_status"] == "passed"
+    assert res3["parameter_health"]["has_burnin_check"] is True
+    assert "Burn-in: ok" in _format_parameter_health(res3)
+    assert "Burn-in: FAIL" not in _format_parameter_health(res3)
+
+    # Zero duration burnin_years still triggers FAIL
+    (st / "output" / "calibration.json").write_text(json.dumps({"burnin_years": 0}), encoding="utf-8")
+    res4 = audit_study_dir(st, study_id="sim-edge")
+    assert res4["parameter_health"]["burnin_check_status"] == "failed"
+    assert res4["parameter_health"]["has_burnin_check"] is False
+
+
 
 
 
