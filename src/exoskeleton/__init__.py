@@ -6,6 +6,7 @@ from exoskeleton.audit import (
     audit_study,
     audit_study_dir,
     check_markdown_quarantine_leaks,
+    check_numeric_invariance,
     extract_parameter_health,
     is_claim_quarantined,
     is_study_quarantined,
@@ -44,8 +45,9 @@ from exoskeleton.plan import (
     run_epistemic_plan,
     validate_next_steps,
 )
-from exoskeleton.publish import build_release_zip, compile_docx, publish_release
+from exoskeleton.publish import build_release_zip, compile_docx, compile_ir_blocks, publish_release
 from exoskeleton.rag import HybridRAG, chunk_text, make_openai_embed_fn, normalize_ligatures
+from exoskeleton.refs import verify_markdown_references
 from exoskeleton.review import (
     ORTHOGONAL_REVIEW_LENSES,
     PRIMED_REVIEW_LENSES,
@@ -91,10 +93,12 @@ __all__ = [
     "build_primed_review_prompt",
     "build_release_zip",
     "check_markdown_quarantine_leaks",
+    "check_numeric_invariance",
     "chunk_text",
     "classify_author_type",
     "collect_evidence_receipts",
     "compile_docx",
+    "compile_ir_blocks",
     "diff_snapshots",
     "export_snapshot",
     "extract_findings",
@@ -125,4 +129,5 @@ __all__ = [
     "summarize_review_provenance",
     "validate_ledger",
     "validate_next_steps",
+    "verify_markdown_references",
 ]

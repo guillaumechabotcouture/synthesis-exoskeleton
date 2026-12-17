@@ -170,7 +170,7 @@ exoskeleton charts <out_dir> \
 ```
 
 ### `exoskeleton publish` & `exoskeleton docx`
-Validates the ledger, generates standalone per-claim 4-Axis Evidence Packets (`evidence_packets/<claim_id>.md` + index), packages a free-form LLM-authored Markdown brief (`--brief-md`, recommended) or YAML fallback draft, compiles a styled Word `.docx`, and optionally creates a manifest-verified `.zip` bundle.
+Validates the ledger, generates standalone per-claim 4-Axis Evidence Packets (`evidence_packets/<claim_id>.md` + index), compiles any optional IR appendix blocks (`<!-- EXO:BEGIN studies_table -->`, `<!-- EXO:BEGIN claims_table -->`, `<!-- EXO:BEGIN critiques_summary -->`) inside free-form Markdown briefs (`--brief-md`, recommended) or renders the YAML fallback draft, compiles a styled Word `.docx`, and optionally creates a manifest-verified `.zip` bundle.
 
 ```bash
 exoskeleton publish <ledger_dir> <out_dir> \
@@ -187,6 +187,13 @@ exoskeleton publish <ledger_dir> <out_dir> \
 
 # Standalone Markdown (+ embedded PNGs) -> styled Word .docx
 exoskeleton docx <brief.md> [-o <brief.docx>]
+```
+
+### `exoskeleton verify-refs` (`exo verify-refs`)
+Deterministically lints numbered references under `References`/`Sources`/`Bibliography` headings: checks duplicate or gapped indices, heading count-range mismatches (e.g. `([1]–[38])`), dangling inline `[N]` body citations, unused references (warnings), and — when online — verifies DOIs against Crossref (404, author surname, and title keywords) and PMIDs against NCBI PubMed E-utilities (404 and author/title match) with optional JSON caching. Exits `0` on `PASS` and `1` on `FAIL`.
+
+```bash
+exo verify-refs <brief.md> [--offline] [--cache <refs_cache.json>] [--json]
 ```
 
 ---
@@ -275,7 +282,9 @@ from exoskeleton import (
     audit_studies_registry,
     build_inspectable_bundle,
     build_primed_review_prompt,
+    check_numeric_invariance,
     compile_docx,
+    compile_ir_blocks,
     diff_snapshots,
     export_snapshot,
     format_diff_markdown,
@@ -285,6 +294,7 @@ from exoskeleton import (
     run_blind_review_panel,
     run_hybrid_iteration,
     validate_ledger,
+    verify_markdown_references,
 )
 ```
 

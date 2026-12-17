@@ -1249,6 +1249,166 @@ def _render_master_brief(
     return "\n".join(lines).strip() + "\n"
 
 
+_IR_BLOCK_RE = re.compile(
+    r"(<!--\s*EXO:BEGIN\s+([a-zA-Z0-9_]+)\s*-->)(.*?)(<!--\s*EXO:END\s+\2\s*-->)",
+    re.DOTALL,
+)
+
+
+def _render_ir_studies_table(
+    ledger: dict[str, Any],
+    studies_audit: dict[str, dict[str, Any]],
+) -> str:
+    ledger_studies = ledger.get("studies") or {}
+    all_sids = sorted(set(studies_audit.keys()) | set(ledger_studies.keys()))
+    if not all_sids:
+        return "*(No studies registered.)*"
+    lines = [
+        "| Study (Wave) | Admission | Verify / CSV | ESS / R-hat | Holdout WAPE (Looks) | Open Pivotal | Parameter & Physics Health |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for sid in all_sids:
+        a = studies_audit.get(sid) or {}
+        st = ledger_studies.get(sid) or {}
+        ph = a.get("parameter_health") if isinstance(a.get("parameter_health"), dict) else {}
+        wave_val = a.get("wave") or st.get("wave")
+        wave = f" ({wave_val})" if wave_val else ""
+        ess_val = _safe_finite_float(a.get("posterior_ess"))
+        if ess_val is None:
+            ess_val = _safe_finite_float(ph.get("ess_min"))
+        rhat_val = _safe_finite_float(a.get("posterior_rhat"))
+        if rhat_val is None:
+            rhat_val = _safe_finite_float(ph.get("rhat_max"))
+        ess = f"{ess_val:.0f}" if ess_val is not None else "n/a"
+        rhat = f"{rhat_val:.3f}" if rhat_val is not None else "n/a"
+        wape_f = _safe_finite_float(a.get("holdout_wape"))
+        wape = f"{wape_f * 100:.1f}%" if wape_f is not None else "n/a"
+        looks = "n/a" if a.get("holdout_looks") is None else a["holdout_looks"]
+        v_raw = a.get("verify_ok")
+        v_ok = "Pass" if v_raw is True else ("n/a" if v_raw is None else str(v_raw))
+        scen_clean = (a.get("scenarios") or {}).get("clean")
+        c_ok = "Clean" if scen_clean is True else ("n/a" if scen_clean is None else "Check")
+        piv = a.get("open_pivotal_count")
+        piv_s = "n/a" if piv is None else str(piv)
+        raw_adm = a.get("study_admission")
+        adm = "n/a" if raw_adm is None or not str(raw_adm).strip() else str(raw_adm)
+        if is_study_quarantined(a):
+            adm = f"{adm} [QUARANTINED]"
+        ph_cell = _md_cell(_format_parameter_health(a, include_convergence=False))
+        lines.append(
+            f"| `{_md_cell(sid)}`{wave} | {_md_cell(adm)} | {v_ok} / {c_ok} | "
+            f"{ess} / {rhat} | {wape} ({looks}) | {piv_s} | {ph_cell} |"
+        )
+    return "\n".join(lines)
+
+
+def _render_ir_claims_table(
+    ledger: dict[str, Any],
+    studies_audit: dict[str, dict[str, Any]],
+) -> str:
+    claims = ledger.get("claims") or {}
+    active_ids = sorted(
+        cid
+        for cid, c in claims.items()
+        if c.get("tier") != "retracted" and not c.get("superseded_by")
+    )
+    if not active_ids:
+        return "*(No active claims in ledger.)*"
+
+    settled_ids = [cid for cid in active_ids if not is_claim_quarantined(claims[cid], studies_audit)]
+    quarantined_ids = [cid for cid in active_ids if is_claim_quarantined(claims[cid], studies_audit)]
+
+    def _row(cid: str) -> str:
+        c = claims[cid]
+        theme = _md_cell(c.get("theme") or "General")
+        badge = _md_cell(ORIGIN_BADGES.get(str(c.get("origin_tag", "")), str(c.get("origin_tag") or "")))
+        tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier") or ""))
+        headline = _md_cell(c.get("headline") or _brief_sentence(c.get("claim", ""), 150))
+        pkt = f"[{cid}.md](evidence_packets/{cid}.md)"
+        return f"| `{_md_cell(cid)}` | {theme} | {badge} | **{tier}** | {headline} | {pkt} |"
+
+    lines: list[str] = []
+    if settled_ids:
+        lines += [
+            "| ID | Theme | Origin | Tier | Headline | Packet |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ] + [_row(cid) for cid in settled_ids]
+
+    if quarantined_ids:
+        if lines:
+            lines.append("")
+        lines += [
+            f"### {QUARANTINE_SECTION_TITLE}",
+            "",
+            "| ID | Theme | Origin | Tier | Headline | Packet |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ] + [_row(cid) for cid in quarantined_ids]
+
+    return "\n".join(lines)
+
+
+def _render_ir_critiques_summary(ledger: dict[str, Any]) -> str:
+    critiques = ledger.get("critiques") or {}
+    prov = summarize_review_provenance(ledger)
+    lines = [
+        f"*Review provenance: {_plural(prov['human_critiques'], 'human critique')}, "
+        f"{_plural(prov['ai_critiques'], 'AI-agent critique')}; "
+        f"{_plural(prov['human_notes'], 'human note')}, {_plural(prov['ai_notes'], 'AI-agent note')}.*",
+        "",
+    ]
+    open_all = [
+        cr
+        for cr in critiques.values()
+        if str(cr.get("status", "open")).lower() in _UNRESOLVED_CRITIQUE_STATUSES
+    ]
+    if open_all:
+        lines += [
+            "| ID, Source & Status | Targets | Severity | Finding |",
+            "| --- | --- | --- | --- |",
+        ]
+        for cr in sorted(open_all, key=lambda x: str(x.get("critique_id", ""))):
+            tgs = ", ".join(cr.get("targets") or []) or "general"
+            if cr.get("link_ref"):
+                tgs += f" ({cr['link_ref']})"
+            id_st = f"{_author_badge(cr)} {cr['critique_id']} ({cr.get('status', 'open')})"
+            lines.append(
+                f"| {_md_cell(id_st)} | {_md_cell(tgs)} | "
+                f"{_md_cell(cr.get('severity', ''))} | {_md_cell(cr.get('summary', ''))} |"
+            )
+    else:
+        lines.append("- *No unresolved critiques logged.*")
+    return "\n".join(lines)
+
+
+def compile_ir_blocks(
+    md_text: str,
+    ledger: dict[str, Any],
+    studies_audit: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Compile optional `<!-- EXO:BEGIN <block> --> ... <!-- EXO:END <block> -->` IR blocks.
+
+    Supports `studies_table`, `claims_table`, and `critiques_summary`. Leaves all prose outside
+    known markers untouched, and returns `md_text` byte-identical when no markers are present.
+    """
+    if not md_text or "EXO:BEGIN" not in md_text:
+        return md_text
+    aud = studies_audit or {}
+
+    def _replace(match: re.Match[str]) -> str:
+        open_tag, block_name, _inner, close_tag = match.groups()
+        if block_name == "studies_table":
+            body = _render_ir_studies_table(ledger, aud)
+        elif block_name == "claims_table":
+            body = _render_ir_claims_table(ledger, aud)
+        elif block_name == "critiques_summary":
+            body = _render_ir_critiques_summary(ledger)
+        else:
+            return match.group(0)
+        return f"{open_tag}\n{body}\n{close_tag}"
+
+    return _IR_BLOCK_RE.sub(_replace, md_text)
+
+
 def _split_md_table_row(line: str) -> list[str]:
     """Split a GFM pipe table row while respecting escaped `\\|` inside cells."""
     s = line.strip()
@@ -1555,7 +1715,7 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
     while i < len(lines):
         raw_ln = lines[i]
         s = raw_ln.strip()
-        if not s or s == "---":
+        if not s or s == "---" or (s.startswith("<!--") and s.endswith("-->")):
             i += 1
             continue
 
@@ -1657,6 +1817,7 @@ def _compile_docx_styled_python_docx(md_path: Path, docx_path: Path) -> Path:
             if (
                 not nxt
                 or nxt == "---"
+                or (nxt.startswith("<!--") and nxt.endswith("-->"))
                 or nxt.startswith(("#", "|", ">", "!["))
                 or re.match(r"^\s*[-*]\s+", nxt_raw)
                 or re.match(r"^\s*\d+\.\s+", nxt_raw)
@@ -1857,7 +2018,7 @@ def publish_release(
         figures_manifest = _load_figures_manifest(fdir, narrative)
 
     brief_md = (
-        custom_brief_text
+        compile_ir_blocks(custom_brief_text, ledger, studies_audit)
         if custom_brief_text is not None
         else _render_master_brief(ledger, studies_audit, narrative, figures_manifest)
     )

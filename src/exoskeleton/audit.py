@@ -1240,3 +1240,97 @@ def audit_studies_registry(studies_yaml: Path | str) -> dict[str, dict[str, Any]
         results[sid]["wave"] = item.get("wave")
         results[sid]["status"] = item.get("status", "active")
     return results
+
+
+_INV_CURRENCY_RE = re.compile(
+    r"(?:\$\s*|\bUSD\s+)([0-9][0-9,]*(?:\.[0-9]+)?)(?:\s*([kKmMbB])(?![A-Za-z]))?"
+)
+_INV_PERCENT_RE = re.compile(r"(?<![A-Za-z0-9_.])([0-9][0-9,]*(?:\.[0-9]+)?)\s*%")
+_INV_MULT_RE = re.compile(r"(?<![A-Za-z0-9_.])([0-9][0-9,]*(?:\.[0-9]+)?)\s*[x×](?![A-Za-z0-9_])")
+_INV_NUM_CITE_RE = re.compile(r"\[(\d+(?:\s*(?:,|–|—|-)\s*\d+)*)\]")
+_INV_STUDY_CITE_RE = re.compile(r"\[(S\d+(?:\s*(?:,|–|—|-)\s*S?\d+)*)\]")
+_INV_LINK_DEF_RE = re.compile(r"^\s*\[\d+\]\s*:")
+
+
+def _extract_invariance_tokens(md_text: str) -> tuple[set[str], set[str]]:
+    """Extract normalized salient numeric tokens (currency, %, multipliers) and citation brackets."""
+    numbers: set[str] = set()
+    citations: set[str] = set()
+    in_code_fence = False
+
+    for raw_ln in (md_text or "").splitlines():
+        s = raw_ln.strip()
+        if s.startswith("```"):
+            in_code_fence = not in_code_fence
+            continue
+        if in_code_fence:
+            continue
+
+        for m in _INV_CURRENCY_RE.finditer(raw_ln):
+            val = m.group(1).replace(",", "")
+            suf = (m.group(2) or "").upper()
+            numbers.add(f"${val}{suf}")
+
+        for m in _INV_PERCENT_RE.finditer(raw_ln):
+            val = m.group(1).replace(",", "")
+            numbers.add(f"{val}%")
+
+        for m in _INV_MULT_RE.finditer(raw_ln):
+            val = m.group(1).replace(",", "")
+            numbers.add(f"{val}x")
+
+        if _INV_LINK_DEF_RE.match(raw_ln):
+            continue
+
+        for m in _INV_NUM_CITE_RE.finditer(raw_ln):
+            for chunk in m.group(1).split(","):
+                chunk = chunk.strip()
+                if not chunk:
+                    continue
+                m_rng = re.fullmatch(r"(\d+)\s*[–—-]\s*(\d+)", chunk)
+                if m_rng:
+                    lo, hi = int(m_rng.group(1)), int(m_rng.group(2))
+                    if 1 <= lo <= hi and lo < 1900 and hi < 1900 and (hi - lo) <= 50:
+                        for n in range(lo, hi + 1):
+                            citations.add(f"[{n}]")
+                elif chunk.isdigit():
+                    n = int(chunk)
+                    if 1 <= n < 1900:
+                        citations.add(f"[{n}]")
+
+        for m in _INV_STUDY_CITE_RE.finditer(raw_ln):
+            for chunk in m.group(1).split(","):
+                chunk = chunk.strip()
+                if not chunk:
+                    continue
+                m_rng = re.fullmatch(r"S(\d+)\s*[–—-]\s*S?(\d+)", chunk)
+                if m_rng:
+                    lo, hi = int(m_rng.group(1)), int(m_rng.group(2))
+                    if 1 <= lo <= hi and (hi - lo) <= 50:
+                        for n in range(lo, hi + 1):
+                            citations.add(f"[S{n}]")
+                else:
+                    m_single = re.fullmatch(r"S(\d+)", chunk)
+                    if m_single:
+                        citations.add(f"[S{int(m_single.group(1))}]")
+
+    return numbers, citations
+
+
+def check_numeric_invariance(before_md: str, after_md: str) -> dict[str, Any]:
+    """Verify a prose polish pass neither dropped nor hallucinated salient numbers or citations."""
+    before_nums, before_cites = _extract_invariance_tokens(before_md)
+    after_nums, after_cites = _extract_invariance_tokens(after_md)
+
+    missing_numbers = sorted(before_nums - after_nums)
+    added_numbers = sorted(after_nums - before_nums)
+    missing_citations = sorted(before_cites - after_cites)
+    added_citations = sorted(after_cites - before_cites)
+
+    return {
+        "ok": not (missing_numbers or added_numbers or missing_citations or added_citations),
+        "missing_numbers": missing_numbers,
+        "added_numbers": added_numbers,
+        "missing_citations": missing_citations,
+        "added_citations": added_citations,
+    }

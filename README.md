@@ -13,12 +13,12 @@ Frontier LLMs are strong scientific reasoners, yet chaining AI summaries across 
 `synthesis-exoskeleton` applies a **"Simplest Is Best"** design: let frontier models reason, investigate, chart, and write freely while enforcing **four timeless deterministic invariants**:
 
 1. **Versioned YAML Ledger (`ledger.py`):** Minimal required fields (`facts.yaml`, `studies.yaml`, `claims.yaml`, `critiques.yaml`, `notes.yaml`) with referential integrity, finite CI ordering, and a hard block preventing `high_confidence` claims from resting on unresolved `pivotal` critiques.
-2. **Deterministic Audit & Incremental RAG (`audit.py`, `rag.py`):** Programmatically audits raw study outputs (`scenarios.csv` NaN/Inf/CrI checks, holdout seals, governance metrics — preserving `None` for unknowns) alongside a ligature-normalized SQLite FTS5 + optional SHA-256 cached dense RRF RAG index over local full-text corpora.
+2. **Deterministic Audit, Reference Linter & Incremental RAG (`audit.py`, `refs.py`, `rag.py`):** Programmatically audits raw study outputs (`scenarios.csv` NaN/Inf/CrI checks, holdout seals, governance metrics, `parameter_health`, `check_numeric_invariance`), deterministically verifies numbered Markdown references/DOIs/PMIDs (`exo verify-refs`), and maintains a ligature-normalized SQLite FTS5 + optional SHA-256 cached dense RRF RAG index over local full-text corpora.
 3. **Empirically Validated Multi-LLM Verification & Epistemic Planning (`iterate.py`, `review.py`, `plan.py`):**
    - **`exoskeleton iterate` (Hybrid C+D):** Cross-provider closed-context Triage → Parallel Read-Only Micro-Investigators + Wild-Card Code Bug Hunter → Structured Claim-Level YAML Patching with deterministic receipt-drop checks → Fresh Read-Only Anti-Failure-Funnel Gatekeeper.
    - **`exoskeleton review` (`exo review`):** Independent fresh-context critics (`logic_auditor`, `quantitative_auditor`, `evidence_skeptic`, `contrarian`, live-web `literature_scout`) plus a **2-phase primed review workflow** — 4 orthogonal truth-surface lenses (`physics_say_do`, `cross_study_logic`, `executive_quarantine`, and live-web `claim_skeptic`, runnable together via `--orthogonal-suite`) followed by a post-freeze **`editorial_polish`** copy-edit & rendered-page pass — ratcheting findings into `critiques.yaml` and open questions into `notes.yaml`.
    - **`exoskeleton plan`:** 3-stage **Epistemic Planner → Live Public-Data Resolver → Cross-Family Skeptic** that converts modeling diagnostics (holdout failures, `parameter_health` anomalies, human critiques, structural sign-flips, EVPI, code bugs) into a triaged Research Action Roadmap separating **Existing Public-Data Lookups** (resolved live), **Modelable *In Silico* Experiments**, and **Non-Modelable Real-World Measurements** (`next_steps.yaml` + `RESEARCH_ROADMAP.md`).
-4. **Publishing, Runnable Bundles & Snapshot Diffs (`charts.py`, `publish.py`, `bundle.py`, `diff.py`):** Renders 300-DPI standard + bespoke LLM-authored figures, packages free-form Markdown briefs (`--brief-md`) + standalone 4-Axis Evidence Packets + styled Word `.docx` + verified `.zip` bundles, builds hygiene-audited runnable AI-inspectable archives (`exo bundle` with `MANIFEST.json`, `AI_README.md`, `REPRODUCE.md`, and safe non-sealed study data), and emits concise snapshot diffs.
+4. **Publishing, IR-Compiled Appendices, Runnable Bundles & Snapshot Diffs (`charts.py`, `publish.py`, `bundle.py`, `diff.py`):** Renders 300-DPI standard + bespoke LLM-authored figures, expands optional IR comment blocks (`<!-- EXO:BEGIN studies_table|claims_table|critiques_summary -->`) inside free-form Markdown briefs (`--brief-md`), packages standalone 4-Axis Evidence Packets + styled Word `.docx` + verified `.zip` bundles, builds hygiene-audited runnable AI-inspectable archives (`exo bundle` with `MANIFEST.json`, `AI_README.md`, `REPRODUCE.md`, and safe non-sealed study data), and emits concise snapshot diffs.
 
 ```mermaid
 flowchart LR
@@ -47,7 +47,7 @@ flowchart LR
 | **[Architecture & Epistemic Design](docs/ARCHITECTURE.md)** | Core design philosophy, dataflow, anti-failure-funnel guardrails, and recompute vs. re-simulate boundaries. |
 | **[Iterative Loop (`Hybrid C+D`)](docs/ITERATIVE_LOOP.md)** | Deep dive on `exoskeleton iterate`, anonymized empirical benchmark rationale, checkpointing, and Gatekeeper verification. |
 | **[Ledger, Audit & Chart Schemas](docs/SCHEMAS.md)** | Copy-pasteable YAML/JSON schemas for all 5 ledger files, `chart_specs.yaml`, `studies_audit.json`, and all validation rules. |
-| **[CLI Reference & Workflows](docs/CLI_AND_WORKFLOWS.md)** | Flag-by-flag reference for all 12 CLI commands, end-to-end living-synthesis playbook, Python API, and troubleshooting. |
+| **[CLI Reference & Workflows](docs/CLI_AND_WORKFLOWS.md)** | Flag-by-flag reference for all 13 CLI commands, end-to-end living-synthesis playbook, Python API, and troubleshooting. |
 | **[Literature Notes (2025–2026)](docs/LIT_REVIEW_2025_2026.md)** | Synthesis of 2025–2026 agentic evidence-synthesis literature (with vintage-LLM caveats). |
 | **[Original Architecture Plan](docs/PLAN.md)** | Historical design plan tracing `v0.1` through `v1.0.0`. |
 
@@ -115,7 +115,8 @@ exo review --lens editorial_polish --bundle /path/to/releases/Inspectable_Bundle
 #   make release         # audit -> validate -> charts -> publish (--strict-quarantine --docx) -> bundle (.zip)
 #   make review-prompts  # all 4 Phase-1 orthogonal lenses + Phase-2 editorial_polish
 
-# 8. Snapshot & diff releases deterministically
+# 8. Verify numbered references/DOIs/PMIDs and snapshot & diff releases deterministically
+exo verify-refs /path/to/freeform_brief.md --cache /path/to/derived/refs_cache.json
 exoskeleton validate /path/to/ledger --studies-audit /path/to/derived/studies_audit.json --snapshot-out /path/to/snapshots/v2.json
 exoskeleton diff /path/to/snapshots/v1.json /path/to/snapshots/v2.json
 ```
@@ -139,7 +140,8 @@ synthesis-exoskeleton/
 │   └── PLAN.md                 # Original minimal architecture plan
 ├── src/exoskeleton/
 │   ├── ledger.py               # Minimal YAML ledger loader, validator & snapshot export
-│   ├── audit.py                # Deterministic study-output & CSV integrity auditor
+│   ├── audit.py                # Deterministic study-output, CSV integrity, parameter health & numeric-invariance auditor
+│   ├── refs.py                 # Stdlib Markdown bibliography, Crossref DOI & PubMed PMID verifier
 │   ├── rag.py                  # Incremental ligature-normalized SQLite FTS5 + dense RRF RAG
 │   ├── iterate.py              # Hybrid C+D investigative loop (triage -> investigators -> patch -> gatekeeper)
 │   ├── review.py               # Fresh-context multi-LLM critic panel + enforced live web + ratchet merge

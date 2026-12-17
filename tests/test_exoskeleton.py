@@ -18,14 +18,16 @@ from exoskeleton.audit import (
     audit_study,
     audit_study_dir,
     check_markdown_quarantine_leaks,
+    check_numeric_invariance,
 )
 from exoskeleton.bundle import audit_bundle_hygiene, build_inspectable_bundle
 from exoskeleton.cli import _parse_critic_specs, main as cli_main
 from exoskeleton.diff import diff_snapshots, format_diff_markdown
 from exoskeleton.ledger import classify_author_type, export_snapshot, load_ledger, validate_ledger
 from exoskeleton.plan import _assemble_planning_context
-from exoskeleton.publish import publish_release
+from exoskeleton.publish import compile_ir_blocks, publish_release
 from exoskeleton.rag import HybridRAG, normalize_ligatures
+from exoskeleton.refs import verify_markdown_references
 from exoskeleton.review import (
     PRIMED_REVIEW_LENSES,
     CriticSpec,
@@ -1669,6 +1671,258 @@ def test_rhat_ess_skips_prespecified_rules_and_rolling_folds(tmp_path: Path) -> 
     ph = res["parameter_health"]
     assert ph["ess_min"] == pytest.approx(1487.0)
     assert ph["rhat_max"] == pytest.approx(1.005)
+
+
+def test_verify_markdown_references_offline_mocked_online_cache_and_cli(tmp_path: Path) -> None:
+    """verify_markdown_references validates offline structure + Crossref/PubMed checks with caching and CLI."""
+    good_md = (
+        "# Synthesis Readout\n\n"
+        "Grid reliability rises under dispatch policy A [1], while storage pricing is bounded in [2].\n\n"
+        "## References ([1]–[2])\n\n"
+        "1. **Garcia et al. (2024).** Regional microgrid reliability benchmarks. "
+        "([DOI](https://doi.org/10.1000/j.grid(24)0001-2)).\n"
+        "2. **Chen M, Patel R (2025).** Utility battery storage dispatch cost survey. PMID: 39123456.\n"
+    )
+
+    fetches: list[str] = []
+
+    def mock_fetch(url: str) -> dict[str, Any] | None:
+        fetches.append(url)
+        if "api.crossref.org" in url and "10.1000%2Fj.grid%2824%290001-2" in url:
+            return {
+                "message": {
+                    "author": [{"family": "García"}, {"family": "Kim"}],
+                    "title": ["Regional microgrid reliability benchmarks across districts"],
+                }
+            }
+        if "esummary.fcgi" in url and "39123456" in url:
+            return {
+                "result": {
+                    "uids": ["39123456"],
+                    "39123456": {
+                        "uid": "39123456",
+                        "sortfirstauthor": "Chen M",
+                        "authors": [{"name": "Chen M"}, {"name": "Patel R"}],
+                        "title": "Utility battery storage dispatch cost survey.",
+                    },
+                }
+            }
+        if "api.crossref.org" in url and "10.1000%2Fwrong-author" in url:
+            return {
+                "message": {
+                    "author": [{"family": "Smith"}, {"family": "Adams"}],
+                    "title": ["Battery degradation cycle model"],
+                }
+            }
+        if "esummary.fcgi" in url and "99999999" in url:
+            return {"result": {"99999999": {"error": "cannot get document summary"}}}
+        if "esummary.fcgi" in url and "88888888" in url:
+            return {
+                "result": {
+                    "uids": ["88888888"],
+                    "88888888": {
+                        "uid": "88888888",
+                        "sortfirstauthor": "Ziegler K",
+                        "authors": [{"name": "Ziegler K"}],
+                        "title": "Deep ocean hydrothermal mineral deposits.",
+                    },
+                }
+            }
+        return None
+
+    cache_file = tmp_path / "refs_cache.json"
+    res_good = verify_markdown_references(good_md, online=True, cache_path=cache_file, fetch_json=mock_fetch)
+    assert res_good["ok"] is True
+    assert res_good["n_refs"] == 2
+    assert res_good["checked_dois"] == 1
+    assert res_good["checked_pmids"] == 1
+    assert res_good["errors"] == []
+    assert res_good["warnings"] == []
+    assert len(fetches) == 2
+    assert cache_file.is_file()
+
+    # Second run with same cache performs zero new fetches
+    fetches.clear()
+    res_cached = verify_markdown_references(good_md, online=True, cache_path=cache_file, fetch_json=mock_fetch)
+    assert res_cached["ok"] is True
+    assert fetches == []
+
+    # Defective document triggers offline & online errors
+    bad_md = (
+        "# Synthesis Readout\n\n"
+        "Body cites [1] and dangling [9].\n\n"
+        "## References ([1]–[5])\n\n"
+        "1. **Jones et al. (2024).** Battery degradation cycle model. doi:10.1000/wrong-author.\n"
+        "3. **Lee et al. (2024).** Missing DOI paper. https://doi.org/10.1000/does-not-exist.\n"
+        "4. **Patel et al. (2024).** Off-by-one PMID solar tariff study. PMID 88888888.\n"
+        "4. **Kim et al. (2023).** Invalid PMID study. PMID: 99999999.\n"
+    )
+    res_bad = verify_markdown_references(bad_md, online=True, fetch_json=mock_fetch)
+    assert res_bad["ok"] is False
+    err_codes = {e["code"] for e in res_bad["errors"]}
+    warn_codes = {w["code"] for w in res_bad["warnings"]}
+    assert "duplicate_ref_number" in err_codes
+    assert "missing_ref_number" in err_codes
+    assert "heading_range_mismatch" in err_codes
+    assert "dangling_citation" in err_codes
+    assert "doi_author_mismatch" in err_codes
+    assert "doi_not_found" in err_codes
+    assert "pmid_mismatch" in err_codes
+    assert "pmid_not_found" in err_codes
+    assert "unused_reference" in warn_codes
+
+    # Offline mode skips network calls and CLI exit code reflects ok/fail
+    good_path = tmp_path / "good_brief.md"
+    bad_path = tmp_path / "bad_brief.md"
+    good_path.write_text(good_md, encoding="utf-8")
+    bad_path.write_text(bad_md, encoding="utf-8")
+    assert cli_main(["verify-refs", str(good_path), "--offline", "--json"]) == 0
+    assert cli_main(["verify-refs", str(bad_path), "--offline"]) == 1
+
+
+def test_compile_ir_blocks_and_publish_release_integration(tmp_path: Path) -> None:
+    """compile_ir_blocks preserves marker-free text byte-identically and compiles all 3 blocks inside publish_release."""
+    ledger_dir = tmp_path / "ir_ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+
+    # Add a retracted claim (must be excluded from claims_table) and a human open critique
+    claims_doc = yaml.safe_load((ledger_dir / "claims.yaml").read_text(encoding="utf-8"))
+    claims_doc["claims"][0].update({"theme": "Core Portfolio", "origin_tag": "new_primary_data"})
+    claims_doc["claims"].append(
+        {
+            "claim_id": "R1",
+            "claim": "Retracted early hypothesis.",
+            "tier": "retracted",
+            "superseded_by": "C1",
+        }
+    )
+    (ledger_dir / "claims.yaml").write_text(yaml.safe_dump(claims_doc), encoding="utf-8")
+    crits_doc = yaml.safe_load((ledger_dir / "critiques.yaml").read_text(encoding="utf-8"))
+    crits_doc["critiques"].append(
+        {
+            "critique_id": "CR-H1",
+            "author": "Dr. A. Reviewer",
+            "author_type": "human",
+            "severity": "non_pivotal",
+            "status": "open",
+            "targets": ["C2"],
+            "summary": "Check seasonal demand assumption.",
+        }
+    )
+    (ledger_dir / "critiques.yaml").write_text(yaml.safe_dump(crits_doc), encoding="utf-8")
+
+    ledger = load_ledger(ledger_dir)
+    studies_audit = {
+        "sim-01": {
+            "wave": "w1",
+            "study_admission": "admit_scoped",
+            "verify_ok": True,
+            "posterior_ess": 1240.0,
+            "posterior_rhat": 1.004,
+            "holdout_wape": 0.082,
+            "holdout_looks": 1,
+            "open_pivotal_count": 0,
+            "scenarios": {"clean": True},
+            "parameter_health": {
+                "calibration_exists": True,
+                "has_burnin_check": True,
+                "burnin_check_status": "passed",
+                "prior_posterior_tension_flags": [],
+                "fixed_params_declared": 4,
+                "rhat_max": 1.004,
+                "ess_min": 1240.0,
+            },
+        }
+    }
+
+    # Marker-free Markdown is returned byte-identical
+    plain = "# Plain Brief\n\nNo IR markers here — keep exact bytes.\n"
+    assert compile_ir_blocks(plain, ledger, studies_audit) == plain
+
+    # Free-form brief with all 3 IR blocks published + DOCX compiled
+    ir_brief = tmp_path / "ir_brief.md"
+    ir_brief.write_text(
+        "# Free-Form Synthesis Brief\n\n"
+        "Opening prose stays completely untouched.\n\n"
+        "## Appendix A. Active Claims\n\n"
+        "<!-- EXO:BEGIN claims_table -->\n"
+        "stale placeholder\n"
+        "<!-- EXO:END claims_table -->\n\n"
+        "## Appendix B. Open Critiques\n\n"
+        "<!-- EXO:BEGIN critiques_summary -->\n"
+        "<!-- EXO:END critiques_summary -->\n\n"
+        "## Appendix C. Study Scorecard\n\n"
+        "<!-- EXO:BEGIN studies_table -->\n"
+        "<!-- EXO:END studies_table -->\n\n"
+        "Closing prose stays completely untouched.\n",
+        encoding="utf-8",
+    )
+    aud_path = tmp_path / "studies_audit.json"
+    aud_path.write_text(json.dumps(studies_audit), encoding="utf-8")
+
+    out_dir = tmp_path / "ir_release"
+    summary = publish_release(
+        ledger_dir,
+        out_dir,
+        brief_md_path=ir_brief,
+        studies_audit_path=aud_path,
+        brief_stem="IR_BRIEF",
+        build_docx=True,
+    )
+    compiled = Path(summary["brief_md"]).read_text(encoding="utf-8")
+    assert "Opening prose stays completely untouched." in compiled
+    assert "Closing prose stays completely untouched." in compiled
+    assert "stale placeholder" not in compiled
+    # claims_table: active C1/C2 present, retracted R1 absent
+    assert "| `C1` |" in compiled and "[C1.md](evidence_packets/C1.md)" in compiled
+    assert "| `R1` |" not in compiled
+    # critiques_summary: provenance line + [Human] CR-H1 open critique
+    assert "1 human critique, 1 AI-agent critique" in compiled
+    assert "[Human] CR-H1 (open)" in compiled
+    # studies_table: canonical convergence, WAPE, and Parameter & Physics Health
+    assert "| `sim-01` (w1) | admit_scoped | Pass / Clean | 1240 / 1.004 | 8.2% (1) | 0 | Burn-in: ok · Tension: 0 · Fixed: 4 |" in compiled
+    # Idempotence check
+    assert compile_ir_blocks(compiled, ledger, studies_audit) == compiled
+    # DOCX strips HTML comment markers cleanly
+    with zipfile.ZipFile(summary["docx"]) as dz:
+        xml = dz.read("word/document.xml").decode("utf-8")
+    assert "EXO:BEGIN" not in xml and "EXO:END" not in xml
+    assert "1240 / 1.004" in xml
+
+
+def test_check_numeric_invariance_prose_rewrite_vs_drops_and_additions() -> None:
+    """check_numeric_invariance passes pure prose rewrites and catches dropped/altered numbers or citations."""
+    before = (
+        "Option A requires $125M/yr net budget (saving $68.1M) and yields an 18% reduction "
+        "at $1,200 per unit (2.4x baseline) [1, 2] [S1]. Repeat anchor [1].\n"
+    )
+    # Pure prose copy-edit: unicode multiplier, comma normalization, tighter phrasing, deduplicated [1]
+    polished = (
+        "Under Option A, net annual spend is $125M per year after $68.1M in offsets, "
+        "delivering an 18% reduction at $1200/unit — 2.4× the baseline [1, 2] [S1].\n"
+    )
+    ok_res = check_numeric_invariance(before, polished)
+    assert ok_res == {
+        "ok": True,
+        "missing_numbers": [],
+        "added_numbers": [],
+        "missing_citations": [],
+        "added_citations": [],
+    }
+
+    # Accidental drops & hallucinations during rewrite
+    mutated = (
+        "Option A requires $130M/yr net budget and yields an 18% reduction "
+        "at $1,200 per unit (2.4x baseline) [1] [S2].\n"
+    )
+    bad_res = check_numeric_invariance(before, mutated)
+    assert bad_res["ok"] is False
+    assert "$125M" in bad_res["missing_numbers"] and "$68.1M" in bad_res["missing_numbers"]
+    assert "$130M" in bad_res["added_numbers"]
+    assert "[2]" in bad_res["missing_citations"] and "[S1]" in bad_res["missing_citations"]
+    assert "[S2]" in bad_res["added_citations"]
+
 
 
 

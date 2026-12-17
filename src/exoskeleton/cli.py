@@ -16,6 +16,7 @@ from exoskeleton.ledger import export_snapshot, load_ledger, validate_ledger
 from exoskeleton.plan import PlanConfig, run_epistemic_plan
 from exoskeleton.publish import compile_docx, publish_release
 from exoskeleton.rag import HybridRAG, make_openai_embed_fn
+from exoskeleton.refs import verify_markdown_references
 from exoskeleton.review import (
     ORTHOGONAL_REVIEW_LENSES,
     PRIMED_REVIEW_LENSES,
@@ -174,6 +175,15 @@ def main(argv: list[str] | None = None) -> int:
     p_doc = sub.add_parser("docx", help="Compile any free-form Markdown brief (+ figures) into a styled Word .docx.")
     p_doc.add_argument("md_path", help="Path to Markdown file.")
     p_doc.add_argument("-o", "--output", help="Output .docx path (defaults to <md_path>.docx).")
+
+    p_vr = sub.add_parser(
+        "verify-refs",
+        help="Deterministically lint numbered Markdown references offline and (optionally) against Crossref & PubMed.",
+    )
+    p_vr.add_argument("md_path", help="Path to Markdown document containing a References/Sources/Bibliography section.")
+    p_vr.add_argument("--offline", action="store_true", help="Skip live Crossref/PubMed network lookups (structural checks only).")
+    p_vr.add_argument("--cache", help="Optional JSON cache path for Crossref/PubMed lookups.")
+    p_vr.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output instead of text summary.")
 
     p_it = sub.add_parser(
         "iterate",
@@ -445,6 +455,28 @@ def main(argv: list[str] | None = None) -> int:
         out_p = compile_docx(src, dst)
         print(f"[exoskeleton docx] Wrote styled Word document to {out_p}")
         return 0
+
+    if args.command == "verify-refs":
+        md_text = Path(args.md_path).read_text(encoding="utf-8")
+        res = verify_markdown_references(
+            md_text,
+            online=not bool(args.offline),
+            cache_path=args.cache,
+        )
+        if args.as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            status = "PASS" if res["ok"] else "FAIL"
+            print(
+                f"[exoskeleton verify-refs] {status} — refs={res['n_refs']} "
+                f"dois={res['checked_dois']} pmids={res['checked_pmids']} "
+                f"errors={len(res['errors'])} warnings={len(res['warnings'])}"
+            )
+            for err in res["errors"]:
+                print(f"  ERROR [{err.get('code', 'error')}]: {err.get('message', '')}")
+            for warn in res["warnings"]:
+                print(f"  WARN  [{warn.get('code', 'warn')}]: {warn.get('message', '')}")
+        return 0 if res["ok"] else 1
 
     if args.command == "iterate":
         cfg = IterateConfig(
