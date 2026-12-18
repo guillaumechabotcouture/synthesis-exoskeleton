@@ -4263,6 +4263,69 @@ def test_s5_bundle_byte_exact_crlf_extra_includes_complete_ledger_and_exclude_gl
     assert verify_bundle(cli_bundle)["ok"] is True
 
 
+def test_v151_verify_ok_false_and_skipped_recheck_stay_quarantined(tmp_path: Path) -> None:
+    """v1.5.1 regression: pre-recheck claim_review admit_scoped must NOT override verify_ok=False or SKIPPED recheck."""
+    from exoskeleton.audit import (
+        audit_scorecard_claim_review_consistency,
+        audit_study_dir,
+        is_study_quarantined,
+    )
+
+    study = tmp_path / "sim-stopped"
+    (study / "output").mkdir(parents=True)
+    (study / "v3_run_meta.json").write_text(
+        json.dumps({"verify_ok": False, "status": "completed", "total_cost_usd": 42.0}),
+        encoding="utf-8",
+    )
+    (study / "v3_verify_report.json").write_text(
+        json.dumps({"ok": False, "hard_codes": ["HOLDOUT_LOOKS_MISMATCH"], "metrics": {}}),
+        encoding="utf-8",
+    )
+    (study / "cross_model_critique.json").write_text(
+        json.dumps(
+            {
+                "critical_issues": [
+                    {"id": f"M-{i}", "severity": "HIGH", "decision_impact": "pivotal_magnitude"}
+                    for i in range(5)
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (study / "output" / "claim_review.json").write_text(
+        json.dumps(
+            {
+                "study_admission": "admit_scoped",
+                "recheck_verdict": "SKIPPED",
+                "open_pivotal_fixable": [f"f-{i}" for i in range(13)],
+                "findings": [
+                    {"id": f"f-{i}", "severity": "HIGH", "status": "open"} for i in range(16)
+                ],
+                "claim_tiers": {"c1": "exploratory_withheld", "c2": "directional_conditional"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    aud = audit_study_dir(study, study_id="sim-stopped")
+    # Must stay quarantined despite stale pre-recheck admit_scoped
+    assert aud["study_admission"] == "exploratory_withheld"
+    assert is_study_quarantined(aud) is True
+    # Must prefer claim_review open_pivotal_fixable (13) over partial cross_model_critique (5)
+    assert aud["open_pivotal_count"] == 13
+    assert aud["run_open_pivotal_fixable_count"] == 13
+    assert aud["run_recheck_verdict"] == "SKIPPED"
+
+    # Scorecard matching open_pivotal_fixable (13*) emits 0 warnings; stale count (5) still warns!
+    brief_ok = "| Study | Open Pivotal |\n| --- | --- |\n| `sim-stopped` | **13*** |\n"
+    brief_stale = "| Study | Open Pivotal |\n| --- | --- |\n| `sim-stopped` | 5 |\n"
+    assert audit_scorecard_claim_review_consistency({}, {"sim-stopped": aud}, brief_md=brief_ok) == []
+    stale_warns = audit_scorecard_claim_review_consistency({}, {"sim-stopped": aud}, brief_md=brief_stale)
+    assert len(stale_warns) == 1
+    assert stale_warns[0]["reported_count"] == 5
+
+
+
 
 
 

@@ -1,6 +1,6 @@
 """Synthesis Exoskeleton — minimal, domain-agnostic core."""
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 
 from exoskeleton.audit import (
     audit_brief_quarantine_compliance,

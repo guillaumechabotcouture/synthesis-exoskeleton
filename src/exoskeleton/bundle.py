@@ -436,10 +436,12 @@ def _render_reproduce_md(
         "",
         "## Sealed Holdout Policy",
         "",
-        "- Sealed holdout files (`holdouts.csv`, `*rct_holdout*`, `withhold*`) and private/redacted "
-        "archives (`local_redacted/`, `raw_archives/`) are **strictly excluded** from shareable bundles.",
-        "- Local runs therefore reproduce model physics, calibration checks, and scenario diagnostics "
-        "on the bundled non-sealed inputs without touching sealed evaluation holdouts.",
+        "- Strictly sealed holdout files (`holdouts.csv`, `*rct_holdout*`, `withhold*`), still-sealed runs' "
+        "held-out partitions, and private/redacted archives (`local_redacted/`, `raw_archives/`) are **strictly excluded** from shareable bundles.",
+        "- For **completed, post-unlock studies**, public surveillance CSVs inside `data_collected/` reflect their "
+        "unlocked post-evaluation state (which may include recent public reporting years scored during the run's "
+        "holdout evaluation); still-sealed studies ship only their pre-unlock training data.",
+        "- Local runs reproduce model physics, calibration diagnostics, and scenario tables on the bundled study inputs.",
         "",
         "## Quickstart",
         "",
@@ -532,7 +534,14 @@ def _render_ai_readme(
         if s.get("quarantined"):
             adm = f"{adm} [QUARANTINED]"
         looks = "n/a" if s.get("holdout_looks") is None else s["holdout_looks"]
-        piv = "n/a" if s.get("open_pivotal_count") is None else s["open_pivotal_count"]
+        raw_piv = s.get("open_pivotal_count")
+        recheck_v = str(s.get("run_recheck_verdict") or "").strip().upper()
+        if raw_piv is None:
+            piv: Any = "n/a"
+        elif recheck_v == "SKIPPED":
+            piv = f"{raw_piv}*"
+        else:
+            piv = raw_piv
         ph_txt = _format_parameter_health(s, include_convergence=True)
         n_data = len(s.get("data_files") or [])
         links = []
@@ -1021,6 +1030,8 @@ def build_inspectable_bundle(
                 "open_pivotal_count": aud.get("open_pivotal_count"),
                 "run_open_findings_count": aud.get("run_open_findings_count"),
                 "run_open_high_findings_count": aud.get("run_open_high_findings_count"),
+                "run_open_pivotal_fixable_count": aud.get("run_open_pivotal_fixable_count"),
+                "run_recheck_verdict": aud.get("run_recheck_verdict"),
                 "tier_counts": aud.get("tier_counts"),
                 "parameter_health": aud.get("parameter_health"),
                 "reproduce_script": reproduce_script,

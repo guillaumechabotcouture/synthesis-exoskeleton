@@ -2278,6 +2278,8 @@ def audit_study_dir(study_dir: Path | str, study_id: str | None = None) -> dict[
         )
 
     open_pivotal_count = gov.get("open_pivotal_count")
+    if open_pivotal_count is None and claim_rev.get("run_open_pivotal_fixable_count") is not None:
+        open_pivotal_count = claim_rev["run_open_pivotal_fixable_count"]
     if open_pivotal_count is None:
         crit_json, _ = _load_json(app_dir / "cross_model_critique.json")
         if isinstance(crit_json, dict) and isinstance(crit_json.get("critical_issues"), list):
@@ -2286,8 +2288,6 @@ def audit_study_dir(study_dir: Path | str, study_id: str | None = None) -> dict[
                 for issue in crit_json["critical_issues"]
                 if isinstance(issue, dict) and _is_pivotal_impact(issue.get("decision_impact"))
             )
-    if open_pivotal_count is None and claim_rev.get("run_open_pivotal_fixable_count") is not None:
-        open_pivotal_count = claim_rev["run_open_pivotal_fixable_count"]
     if open_pivotal_count is None and claim_rev.get("run_open_high_findings_count") is not None:
         open_pivotal_count = claim_rev["run_open_high_findings_count"]
 
@@ -2323,8 +2323,14 @@ def audit_study_dir(study_dir: Path | str, study_id: str | None = None) -> dict[
     posterior_rhat = max(rhat_vals) if rhat_vals else None
 
     study_admission = gov.get("study_admission")
-    if study_admission is None and claim_rev.get("run_study_admission") is not None:
-        study_admission = claim_rev["run_study_admission"]
+    run_adm_raw = claim_rev.get("run_study_admission")
+    run_adm_norm = str(run_adm_raw or "").strip().lower()
+    recheck_skipped = str(claim_rev.get("run_recheck_verdict") or "").strip().upper() == "SKIPPED"
+    if study_admission is None and run_adm_raw is not None:
+        if run_adm_norm in ("block", "blocked", "exploratory_withheld", "pivotal_blocked", "quarantined"):
+            study_admission = run_adm_raw
+        elif meta.get("verify_ok") is not False and not recheck_skipped:
+            study_admission = run_adm_raw
     if study_admission is None:
         hard_codes = verify_rep.get("hard_codes") if isinstance(verify_rep.get("hard_codes"), list) else []
         has_open_piv = open_pivotal_count is not None and open_pivotal_count > 0
@@ -2460,16 +2466,20 @@ def audit_scorecard_claim_review_consistency(
         aud = studies_audit.get(sid) or {}
         run_open = aud.get("run_open_findings_count")
         run_high = aud.get("run_open_high_findings_count")
-        if run_open is None and run_high is None:
+        run_piv = aud.get("run_open_pivotal_fixable_count")
+        if run_open is None and run_high is None and run_piv is None:
             continue
 
+        expected_piv = run_piv if isinstance(run_piv, int) and not isinstance(run_piv, bool) else run_high
         gov_piv = aud.get("open_pivotal_count")
+        valid_piv_targets = {
+            v for v in (run_piv, run_high) if isinstance(v, int) and not isinstance(v, bool)
+        }
         if (
             isinstance(gov_piv, int)
             and not isinstance(gov_piv, bool)
-            and isinstance(run_high, int)
-            and not isinstance(run_high, bool)
-            and gov_piv != run_high
+            and valid_piv_targets
+            and gov_piv not in valid_piv_targets
         ):
             warnings.append(
                 {
@@ -2479,9 +2489,10 @@ def audit_scorecard_claim_review_consistency(
                     "reported_count": gov_piv,
                     "run_open_findings_count": run_open,
                     "run_open_high_findings_count": run_high,
+                    "run_open_pivotal_fixable_count": run_piv,
                     "message": (
                         f"Study '{sid}': scorecard open_pivotal_count={gov_piv} disagrees with "
-                        f"on-disk claim_review.json (open_high={run_high}, open_total={run_open})."
+                        f"on-disk claim_review.json (open_pivotal_fixable={run_piv}, open_high={run_high}, open_total={run_open})."
                     ),
                 }
             )
@@ -2490,7 +2501,7 @@ def audit_scorecard_claim_review_consistency(
         for mkey, expected_val, label in (
             ("open_findings_count", run_open, "open_findings_count"),
             ("open_objections", run_open, "open_objections"),
-            ("open_pivotal_count", run_high, "open_pivotal_count"),
+            ("open_pivotal_count", expected_piv, "open_pivotal_count"),
         ):
             mval = st_entry.get(mkey)
             if (
@@ -2572,10 +2583,13 @@ def audit_scorecard_claim_review_consistency(
                                             aud = studies_audit[sid]
                                             run_open = aud.get("run_open_findings_count")
                                             run_high = aud.get("run_open_high_findings_count")
-                                            # If the cell already embeds `(run: X open...)`, check leading number against run_high/open
+                                            run_piv = aud.get("run_open_pivotal_fixable_count")
+                                            # If the cell already embeds `(run: X open...)`, check leading number against run_piv/high/open
                                             has_run_annotation = bool(re.search(r"\brun\s*:", cell_txt, re.IGNORECASE))
                                             valid_targets = {
-                                                v for v in (run_open, run_high) if isinstance(v, int) and not isinstance(v, bool)
+                                                v
+                                                for v in (run_piv, run_open, run_high)
+                                                if isinstance(v, int) and not isinstance(v, bool)
                                             }
                                             if not has_run_annotation and valid_targets and reported not in valid_targets:
                                                 warnings.append(
@@ -2588,11 +2602,12 @@ def audit_scorecard_claim_review_consistency(
                                                         "reported_count": reported,
                                                         "run_open_findings_count": run_open,
                                                         "run_open_high_findings_count": run_high,
+                                                        "run_open_pivotal_fixable_count": run_piv,
                                                         "message": (
                                                             f"Brief scorecard (line {idx + 1}) reports {reported} open "
                                                             f"finding(s) for {_format_alias_ref(matched_alias, sid)}, "
                                                             f"disagreeing with on-disk claim_review.json "
-                                                            f"(open_high={run_high}, open_total={run_open})."
+                                                            f"(open_pivotal_fixable={run_piv}, open_high={run_high}, open_total={run_open})."
                                                         ),
                                                     }
                                                 )

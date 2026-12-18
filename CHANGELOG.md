@@ -2,6 +2,13 @@
 
 All notable changes to `synthesis-exoskeleton` are documented here.
 
+## [1.5.1] - 2026-12-18
+
+### Fixed
+- **Fail-closed `study_admission` precedence (`audit.py`):** Pre-recheck `claim_review.json` `study_admission="admit_scoped"` no longer overrides `verify_ok=False` or `recheck_verdict="SKIPPED"` when `governance_appendix.md` is absent; such runs remain `exploratory_withheld` (`quarantined=True`).
+- **Accurate `open_pivotal_count` & scorecard comparison (`audit.py`, `bundle.py`):** Prefer `claim_review.json` `open_pivotal_fixable` ahead of partial `cross_model_critique.json` counts, include `open_pivotal_fixable` in `audit_scorecard_claim_review_consistency()` targets, and mark skipped-recheck counts with `*` in `AI_README.md`.
+- **Accurate `REPRODUCE.md` holdout wording (`bundle.py`):** Explicitly distinguishes strictly excluded sealed holdout files from unlocked post-evaluation public surveillance tables in completed runs.
+
 ## [1.5.0] - 2026-12-18
 
 ### Fixed & Hardened
