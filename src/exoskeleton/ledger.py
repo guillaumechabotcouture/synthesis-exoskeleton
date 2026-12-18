@@ -29,6 +29,18 @@ VALID_TIERS = {
 VALID_CRITIQUE_STATUSES = {"open", "resolved", "evidence_limited", "dissent"}
 VALID_SEVERITIES = {"pivotal", "non_pivotal"}
 VALID_AUTHOR_TYPES = {"human", "ai_agent"}
+VALID_READMISSION_STATUSES = {"directional_only", "admitted"}
+
+_LEDGER_MAGNITUDE_RE = re.compile(
+    r"(?:"
+    r"\$\s*[0-9][0-9,]*(?:\.[0-9]+)?(?:\s*[kKmMbB])?(?:/[A-Za-z][A-Za-z0-9_-]*)?"
+    r"|\b(?:USD|EUR)\s*[0-9][0-9,]*(?:\.[0-9]+)?(?:\s*[kKmMbB])?(?:/[A-Za-z][A-Za-z0-9_-]*)?"
+    r"|\b(?:ICER|NMB|ROI|BCR)\b[^\n|.;]{0,30}[0-9]"
+    r"|\b[0-9][0-9,]*(?:\.[0-9]+)?\s*(?:per\s+(?:DALY|QALY|YLL|LYG|case|death|life|unit|person|averted)|/\s*(?:DALY|QALY|YLL|LYG|case|death|unit))\b"
+    r"|\b[0-9]+(?:\.[0-9]+)?%\s*(?:reduction|decrease|increase|averted|lower|higher|fewer|more|drop|gain|incidence|mortality)\b"
+    r")",
+    re.IGNORECASE,
+)
 
 _AI_AUTHOR_TOKENS = (
     "claude",
@@ -206,6 +218,39 @@ def load_ledger(ledger_dir: Path | str) -> dict[str, dict[str, dict[str, Any]]]:
     return ledger
 
 
+def _is_model_derived_fact(fact: dict[str, Any] | None) -> bool:
+    """Return True if a fact's `source_type` indicates a model-derived output (e.g., `model_output`)."""
+    if not isinstance(fact, dict):
+        return False
+    st = str(fact.get("source_type") or "").strip().lower()
+    return st.startswith("model")
+
+
+def _claim_quotes_study_magnitudes(claim: dict[str, Any], study_id: str) -> bool:
+    """Return True if a claim's headline, claim text, or evidence_table pairs `study_id` with policy magnitudes."""
+    pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(study_id)}(?![A-Za-z0-9_-])")
+    for key in ("headline", "claim", "range_summary"):
+        txt = str(claim.get(key) or "")
+        if txt and pat.search(txt) and _LEDGER_MAGNITUDE_RE.search(txt):
+            return True
+    tbl = claim.get("evidence_table")
+    if isinstance(tbl, dict):
+        for row in tbl.get("rows") or []:
+            row_txt = " ".join(str(cell) for cell in row) if isinstance(row, (list, tuple)) else str(row)
+            if pat.search(row_txt) and _LEDGER_MAGNITUDE_RE.search(row_txt):
+                return True
+    elif isinstance(tbl, list):
+        for row in tbl:
+            row_txt = (
+                " ".join(f"{k}: {v}" for k, v in row.items())
+                if isinstance(row, dict)
+                else str(row)
+            )
+            if pat.search(row_txt) and _LEDGER_MAGNITUDE_RE.search(row_txt):
+                return True
+    return False
+
+
 def validate_ledger(ledger: dict[str, dict[str, dict[str, Any]]]) -> list[str]:
     """Run authoritative integrity and epistemic-guardrail checks across the ledger."""
     errors: list[str] = []
@@ -239,6 +284,26 @@ def validate_ledger(ledger: dict[str, dict[str, dict[str, Any]]]) -> list[str]:
             if lo_f > hi_f:
                 errors.append(f"Fact {fid}: ci_low ({lo_f}) > ci_high ({hi_f})")
 
+    # 1b. Study optional readmission schema validation
+    for sid, st in sorted(studies.items()):
+        raw_readm = st.get("readmission")
+        if raw_readm is not None:
+            if not isinstance(raw_readm, dict):
+                errors.append(f"Study {sid}: 'readmission' must be a mapping")
+            else:
+                r_status = str(raw_readm.get("status") or "").strip().lower().replace("-", "_").replace(" ", "_")
+                if r_status not in VALID_READMISSION_STATUSES:
+                    errors.append(
+                        f"Study {sid}: invalid readmission.status {raw_readm.get('status')!r} "
+                        f"(use 'directional_only' or 'admitted')"
+                    )
+                approved_by = raw_readm.get("approved_by")
+                if not isinstance(approved_by, str) or not approved_by.strip():
+                    errors.append(f"Study {sid}: readmission requires a non-empty string 'approved_by'")
+                rationale = raw_readm.get("rationale")
+                if not isinstance(rationale, str) or not rationale.strip():
+                    errors.append(f"Study {sid}: readmission requires a non-empty string 'rationale'")
+
     # 2. Claim references, tier validity, and superseded_by cycle checks
     for cid, c in sorted(claims.items()):
         if not str(c.get("claim") or "").strip():
@@ -246,6 +311,11 @@ def validate_ledger(ledger: dict[str, dict[str, dict[str, Any]]]) -> list[str]:
         tier = c.get("tier")
         if tier is not None and tier not in VALID_TIERS:
             errors.append(f"Claim {cid}: invalid tier '{tier}'")
+        raw_indep = c.get("independent_of_study_critiques")
+        if raw_indep is not None and (not isinstance(raw_indep, str) or not raw_indep.strip()):
+            errors.append(
+                f"Claim {cid}: 'independent_of_study_critiques' must be a non-empty string rationale"
+            )
         for fid in _as_str_list(c.get("supported_by_facts")) + _as_str_list(c.get("contradicted_by_facts")):
             if fid not in facts:
                 errors.append(f"Claim {cid}: unknown fact reference '{fid}'")
@@ -262,6 +332,7 @@ def validate_ledger(ledger: dict[str, dict[str, dict[str, Any]]]) -> list[str]:
 
     # 3. Critique integrity & high_confidence blocking
     active_pivotal_study_critiques: dict[str, list[str]] = {}
+    active_pivotal_claim_critiques: set[str] = set()
     for crid, cr in sorted(critiques.items()):
         raw_status = cr.get("status")
         status = "open" if raw_status is None else str(raw_status).strip().lower()
@@ -294,24 +365,57 @@ def validate_ledger(ledger: dict[str, dict[str, dict[str, Any]]]) -> list[str]:
 
         if status in ("open", "dissent", "evidence_limited") and sev == "pivotal":
             for tid in targets:
-                if tid in claims and claims[tid].get("tier") == "high_confidence":
-                    errors.append(
-                        f"Claim {tid}: marked 'high_confidence' while pivotal critique {crid} is '{status}'"
-                    )
+                if tid in claims:
+                    active_pivotal_claim_critiques.add(tid)
+                    if claims[tid].get("tier") == "high_confidence":
+                        errors.append(
+                            f"Claim {tid}: marked 'high_confidence' while pivotal critique {crid} is '{status}'"
+                        )
                 if tid in studies:
                     active_pivotal_study_critiques.setdefault(tid, []).append(crid)
 
-    # Model-only high_confidence claims cannot rest on studies with open pivotal critiques
+    # High-confidence claims citing studies with active pivotal critiques MUST fail unless
+    # supported_by_studies is empty OR an explicit non-empty 'independent_of_study_critiques'
+    # rationale is set alongside primary facts (with no direct pivotal critique on the claim
+    # and no policy magnitudes quoted from that study).
     for cid, c in sorted(claims.items()):
         if c.get("tier") != "high_confidence":
             continue
-        if _as_str_list(c.get("supported_by_facts")):
-            continue  # Primary-data/accounting facts stand independently of model bugs
-        for sid in _as_str_list(c.get("supported_by_studies")):
-            if sid in active_pivotal_study_critiques:
-                cr_list = ", ".join(active_pivotal_study_critiques[sid])
+        sup_studies = _as_str_list(c.get("supported_by_studies"))
+        if not sup_studies:
+            continue
+        sup_facts = _as_str_list(c.get("supported_by_facts"))
+        non_model_facts = [fid for fid in sup_facts if not _is_model_derived_fact(facts.get(fid))]
+        raw_indep = c.get("independent_of_study_critiques")
+        indep_rationale = raw_indep.strip() if isinstance(raw_indep, str) else ""
+        for sid in sup_studies:
+            if sid not in active_pivotal_study_critiques:
+                continue
+            cr_list = ", ".join(active_pivotal_study_critiques[sid])
+            if indep_rationale and non_model_facts and cid not in active_pivotal_claim_critiques:
+                if _claim_quotes_study_magnitudes(c, sid):
+                    errors.append(
+                        f"Claim {cid}: 'high_confidence' claim sets 'independent_of_study_critiques' "
+                        f"but still quotes policy magnitudes from study '{sid}' which has active "
+                        f"pivotal critique(s): {cr_list}"
+                    )
+                continue
+            if indep_rationale and sup_facts and not non_model_facts:
                 errors.append(
-                    f"Claim {cid}: model-only 'high_confidence' claim depends on study '{sid}' "
+                    f"Claim {cid}: 'high_confidence' claim cannot waive active pivotal critique(s) "
+                    f"({cr_list}) on study '{sid}' using model-derived facts only ({sup_facts}); "
+                    f"non-model primary facts are required"
+                )
+            elif sup_facts:
+                errors.append(
+                    f"Claim {cid}: 'high_confidence' claim cites study '{sid}' with active pivotal "
+                    f"critique(s) ({cr_list}); attaching 'supported_by_facts' alone does not bypass "
+                    f"study critiques without an explicit 'independent_of_study_critiques' rationale "
+                    f"backed by non-model primary facts (or removing '{sid}' from supported_by_studies)"
+                )
+            else:
+                errors.append(
+                    f"Claim {cid}: 'high_confidence' claim depends on study '{sid}' "
                     f"with active pivotal critique(s): {cr_list}"
                 )
 

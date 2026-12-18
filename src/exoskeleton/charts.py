@@ -123,31 +123,124 @@ def plot_study_scorecard(
             ax1.spines["top"].set_visible(False)
             ax1.spines["right"].set_visible(False)
 
-            wapes = []
+            wapes: list[float | None] = []
+            host_baselines: list[float | None] = []
+            beats_flags: list[bool | None] = []
             for sid in study_ids:
-                w = studies_audit[sid].get("holdout_wape")
-                if w is not None and math.isfinite(float(w)):
-                    wapes.append(float(w))
-                else:
-                    wapes.append(None)
+                rec = studies_audit[sid] or {}
+                w = rec.get("holdout_wape")
+                w_f: float | None = None
+                if w is not None and not isinstance(w, bool):
+                    try:
+                        cand_w = float(w)
+                        if math.isfinite(cand_w):
+                            w_f = cand_w
+                    except (TypeError, ValueError):
+                        pass
+                wapes.append(w_f)
 
-            bar_vals = [w * 100.0 if w is not None else 0.0 for w in wapes]
-            bar_cols = []
-            for w in wapes:
-                if w is None:
-                    bar_cols.append("#dddddd")
-                elif naive_benchmark_wape is None:
-                    bar_cols.append("#2b8cbe")
-                elif w <= naive_benchmark_wape:
-                    bar_cols.append("#2b8cbe")
+                hb_nested = rec.get("holdout_baseline_benchmarks")
+                hb_dict = hb_nested if isinstance(hb_nested, dict) else {}
+                raw_hb = rec.get("host_baseline_wape")
+                if raw_hb is None:
+                    raw_hb = hb_dict.get("flat_last_train_wape")
+                hb_f: float | None = None
+                if raw_hb is not None and not isinstance(raw_hb, bool):
+                    try:
+                        cand_hb = float(raw_hb)
+                        if math.isfinite(cand_hb):
+                            hb_f = cand_hb
+                    except (TypeError, ValueError):
+                        pass
+                host_baselines.append(hb_f)
+
+                raw_beats = rec.get("beats_flat_last_train")
+                if not isinstance(raw_beats, bool):
+                    raw_beats = hb_dict.get("beats_flat_last_train")
+                if isinstance(raw_beats, bool):
+                    beats_flags.append(raw_beats)
+                elif w_f is not None and hb_f is not None:
+                    beats_flags.append(w_f <= hb_f)
                 else:
-                    bar_cols.append("#8c2d04")
+                    beats_flags.append(None)
+
+            has_per_study_baselines = any(
+                hb is not None or b is not None for hb, b in zip(host_baselines, beats_flags)
+            )
+            bar_vals = [w * 100.0 if w is not None else 0.0 for w in wapes]
+            bar_cols: list[str] = []
+            if has_per_study_baselines:
+                for w, beats in zip(wapes, beats_flags):
+                    if w is None:
+                        bar_cols.append("#dddddd")
+                    elif beats is True:
+                        bar_cols.append("#2b8cbe")
+                    elif beats is False:
+                        bar_cols.append("#8c2d04")
+                    else:
+                        bar_cols.append("#888888")
+            else:
+                for w in wapes:
+                    if w is None:
+                        bar_cols.append("#dddddd")
+                    elif naive_benchmark_wape is None:
+                        bar_cols.append("#2b8cbe")
+                    elif w <= naive_benchmark_wape:
+                        bar_cols.append("#2b8cbe")
+                    else:
+                        bar_cols.append("#8c2d04")
 
             ax2.barh(y_pos, bar_vals, color=bar_cols, height=0.62, zorder=2)
-            max_x = max(bar_vals + [20.0])
-            if naive_benchmark_wape is not None:
-                from matplotlib.patches import Patch
+            max_x = max(
+                bar_vals + [hb * 100.0 for hb in host_baselines if hb is not None] + [20.0]
+            )
+            if has_per_study_baselines:
                 from matplotlib.lines import Line2D
+                from matplotlib.patches import Patch
+
+                has_any_marker = False
+                for i, hb in enumerate(host_baselines):
+                    if hb is not None:
+                        has_any_marker = True
+                        hb_pct = hb * 100.0
+                        ax2.plot(
+                            [hb_pct, hb_pct],
+                            [i - 0.31, i + 0.31],
+                            color="#b2182b",
+                            linewidth=2.0,
+                            zorder=4,
+                        )
+                        ax2.scatter([hb_pct], [i], color="#b2182b", marker="d", s=24, zorder=5)
+
+                r_handles: list[Any] = [
+                    Patch(facecolor="#2b8cbe", label="Beats own baseline"),
+                    Patch(facecolor="#8c2d04", label="> own baseline"),
+                ]
+                if any(w is not None and b is None for w, b in zip(wapes, beats_flags)):
+                    r_handles.append(Patch(facecolor="#888888", label="No host baseline"))
+                if has_any_marker:
+                    r_handles.append(
+                        Line2D(
+                            [0],
+                            [0],
+                            color="#b2182b",
+                            marker="d",
+                            markersize=5,
+                            linewidth=1.6,
+                            label="Own flat baseline",
+                        )
+                    )
+                ax2.legend(
+                    handles=r_handles,
+                    loc="upper center",
+                    bbox_to_anchor=(0.5, -0.14),
+                    ncol=2,
+                    frameon=False,
+                    fontsize=8.0,
+                )
+            elif naive_benchmark_wape is not None:
+                from matplotlib.lines import Line2D
+                from matplotlib.patches import Patch
 
                 bm_pct = naive_benchmark_wape * 100.0
                 max_x = max(max_x, bm_pct)
@@ -172,17 +265,22 @@ def plot_study_scorecard(
                     fontsize=8.0,
                 )
 
-            for i, (w, bv) in enumerate(zip(wapes, bar_vals)):
+            for i, (w, bv, hb) in enumerate(zip(wapes, bar_vals, host_baselines)):
                 lbl = f"{bv:.1f}%" if w is not None else "n/a"
+                txt_x = bv + max_x * 0.02
+                if has_per_study_baselines and hb is not None:
+                    hb_pct = hb * 100.0
+                    if hb_pct >= bv and (hb_pct - bv) < max_x * 0.14:
+                        txt_x = hb_pct + max_x * 0.025
                 ax2.text(
-                    bv + max_x * 0.02,
+                    txt_x,
                     i,
                     lbl,
                     va="center",
                     fontsize=8.3,
                     color="#222222",
                     bbox=dict(facecolor="white", edgecolor="none", alpha=0.9, pad=1.0),
-                    zorder=5,
+                    zorder=6,
                 )
 
             ax2.set_yticks(y_pos)

@@ -191,10 +191,55 @@ def test_ledger_load_validate_and_guardrails(tmp_path: Path) -> None:
         "targets": ["sim-01"],
         "summary": "Sampler non-convergence in sim-01.",
     }
+    # Active pivotal critique on sim-01 blocks BOTH model-only C3 AND fact+study C1 (supported_by_facts loophole closed)
     errs = validate_ledger(ledger)
     assert any("C3" in e and "sim-01" in e for e in errs)
-    # Fact-backed C1 is NOT falsely blocked by sim-01's model critique
-    assert not any("Claim C1:" in e for e in errs)
+    assert any("Claim C1:" in e and "sim-01" in e for e in errs)
+
+    # Pure primary-data claim (empty supported_by_studies) is NOT blocked by sim-01's model critique
+    ledger["claims"]["C-PURE"] = {
+        "claim_id": "C-PURE",
+        "claim": "Pure primary-data anchor from F1 only.",
+        "tier": "high_confidence",
+        "supported_by_facts": ["F1"],
+    }
+    errs_pure = validate_ledger(ledger)
+    assert not any("Claim C-PURE:" in e for e in errs_pure)
+    del ledger["claims"]["C-PURE"]
+
+    # Explicit non-empty independent_of_study_critiques rationale backed by non-model primary facts clears C1
+    ledger["claims"]["C1"]["independent_of_study_critiques"] = (
+        "Accounting total derived solely from primary survey anchor F1; sim-01 provides background only."
+    )
+    errs_indep = validate_ledger(ledger)
+    assert not any("Claim C1:" in e for e in errs_indep)
+
+    # Model-derived fact (source_type='model_output') CANNOT waive active pivotal study critiques
+    ledger["facts"]["F1"]["source_type"] = "model_output"
+    errs_model_fact = validate_ledger(ledger)
+    assert any("Claim C1:" in e and "model-derived facts" in e for e in errs_model_fact)
+    del ledger["facts"]["F1"]["source_type"]
+
+    # Claim with independent_of_study_critiques that still quotes policy magnitudes alongside sim-01 MUST fail
+    orig_headline = ledger["claims"]["C1"]["headline"]
+    ledger["claims"]["C1"]["headline"] = "sim-01 projects $410/DALY across region_X."
+    errs_quoted = validate_ledger(ledger)
+    assert any("Claim C1:" in e and "quotes policy magnitudes" in e for e in errs_quoted)
+    ledger["claims"]["C1"]["headline"] = orig_headline
+
+    # Malformed study readmission schema fails validation; valid readmission passes
+    ledger["studies"]["sim-01"]["readmission"] = {"status": "directional_only", "approved_by": ""}
+    errs_readm_bad = validate_ledger(ledger)
+    assert any("Study sim-01:" in e and "approved_by" in e for e in errs_readm_bad)
+    assert any("Study sim-01:" in e and "rationale" in e for e in errs_readm_bad)
+    ledger["studies"]["sim-01"]["readmission"] = {
+        "status": "directional_only",
+        "approved_by": "Lead Methodologist",
+        "rationale": "Ordering verified; absolute scale remains provisional.",
+        "audit_script": "audits/check_sim01.py",
+    }
+    assert not any("Study sim-01:" in e for e in validate_ledger(ledger))
+    del ledger["studies"]["sim-01"]["readmission"]
 
     # Self-supersession and invalid intervals are rejected
     ledger["claims"]["C2"]["superseded_by"] = "C2"
@@ -3407,6 +3452,816 @@ def test_run_lit_audit_edison_lazy_import_mocked_and_cached(
     assert r_fail["ok"] is False and r_fail["n_ok"] == 1 and r_fail["n_failed"] == 1
     r_recover = run_lit_audit_edison(plan_path, flaky_dir, max_concurrent=1)
     assert r_recover["ok"] is True and r_recover["n_ok"] == 2 and r_recover["n_cached"] == 1
+
+
+def test_s1_short_alias_quarantine_separated_and_readmission(tmp_path: Path) -> None:
+    """S1: short citation aliases ([S#], cite_key, registry tables), strict quarantine_separated, and readmission."""
+    from exoskeleton.audit import (
+        audit_brief_quarantine_compliance,
+        build_study_alias_map,
+        get_effective_study_status,
+        get_study_readmission,
+    )
+
+    ledger = {
+        "facts": {"F1": {"id": "F1", "statement": "Primary baseline unit cost = $50/unit."}},
+        "studies": {
+            "study-01": {"study_id": "study-01", "wave": "w1", "cite_key": "[S1]"},
+            "study-w3-01": {"study_id": "study-w3-01", "wave": "w3", "short_id": "S17", "display_id": "MOD-17"},
+            "study-w3-02": {"study_id": "study-w3-02", "wave": "w3", "index": 18},
+            "study-w3-03": {
+                "study_id": "study-w3-03",
+                "wave": "w3",
+                "readmission": {
+                    "status": "directional_only",
+                    "approved_by": "Review Chair",
+                    "rationale": "Qualitative ordering confirmed; magnitudes provisional.",
+                    "audit_script": "audits/check_w3_03.py",
+                },
+            },
+            "study-w3-04": {
+                "study_id": "study-w3-04",
+                "wave": "w3",
+                "readmission": {
+                    "status": "admitted",
+                    "approved_by": "Review Chair",
+                    "rationale": "Full rerun passed convergence and holdout verification.",
+                },
+            },
+            "study-w3-05": {
+                "study_id": "study-w3-05",
+                "wave": "w3",
+                "readmission": {
+                    "status": "admitted",
+                    "approved_by": "",
+                    "rationale": "Incomplete readmission must fail closed.",
+                },
+            },
+        },
+        "claims": {},
+        "critiques": {},
+        "notes": {},
+    }
+    studies_audit = {
+        "study-01": {"study_admission": "admit_scoped", "quarantined": False},
+        "study-w3-01": {"study_admission": "exploratory_withheld", "quarantined": True},
+        "study-w3-02": {"study_admission": "pivotal_blocked", "quarantined": True},
+        "study-w3-03": {"study_admission": "exploratory_withheld", "quarantined": True},
+        "study-w3-04": {"study_admission": "exploratory_withheld", "quarantined": True},
+        "study-w3-05": {"study_admission": "pivotal_blocked", "quarantined": True},
+    }
+
+    # 1. Readmission resolution (admitted clears quarantine; directional_only stays capped; incomplete fails closed)
+    assert get_effective_study_status(studies_audit["study-w3-03"], ledger["studies"]["study-w3-03"]) == "readmitted_directional_only"
+    assert get_effective_study_status(studies_audit["study-w3-04"], ledger["studies"]["study-w3-04"]) == "readmitted_admitted"
+    assert get_study_readmission(studies_audit["study-w3-05"], ledger["studies"]["study-w3-05"]) is None
+    assert get_effective_study_status(studies_audit["study-w3-05"], ledger["studies"]["study-w3-05"]) == "quarantined"
+
+    # 2. Brief-table alias parsing + short-token scanning ([S17], S17, MOD-17, compound [S16-S18], and table-parsed [S22])
+    brief_md = (
+        "# Synthesis Brief\n\n"
+        "## Executive Policy Findings\n\n"
+        "Intervention A achieves an ICER of $410/DALY in region_X ([S17]).\n"
+        "Across pooled runs [S16-S18], costs drop by 22% reduction at $320/DALY.\n"
+        "Using explicit alias MOD-17 yields $510/DALY.\n"
+        "Table-mapped study [S22] projects $600/DALY without disclaimer.\n"
+        "Directional readmitted study [S4] projects $290/DALY without caveat.\n"
+        "Directional readmitted study [S4] shows exploratory provisional range $290/DALY (directional only).\n"
+        "Fully readmitted study [S5] yields $180/DALY.\n\n"
+        "## Appendix E. References & Auditable Sources\n\n"
+        "| Ref | Study ID | Status |\n"
+        "| --- | --- | --- |\n"
+        "| **[S1]** | `study-01` | active |\n"
+        "| **[S17]** | `study-w3-01` | withheld |\n"
+        "| **[S18]** | `study-w3-02` | blocked |\n"
+        "| **[S4]** | `study-w3-03` | directional_only |\n"
+        "| **[S5]** | `study-w3-04` | admitted |\n"
+        "| **[S22]** | `study-w3-05` | blocked |\n"
+    )
+    amap = build_study_alias_map(studies_audit, ledger=ledger, brief_md=brief_md)
+    assert "[S17]" in amap["study-w3-01"] and "MOD-17" in amap["study-w3-01"]
+    assert "[S22]" in amap["study-w3-05"] and "S22" in amap["study-w3-05"]
+
+    md_warns = audit_brief_quarantine_compliance(brief_md, studies_audit, ledger=ledger)
+    # Must catch: [S17] line, [S16-S18] range line, MOD-17 line, [S22] line, AND unflagged directional [S4] line!
+    # Must NOT flag: caveated directional [S4] line, fully readmitted [S5] line, or Appendix E!
+    assert len(md_warns) == 5
+    by_canon = {tuple(w["referenced_ids"]): w for w in md_warns}
+    assert ("study-w3-01",) in by_canon
+    assert ("study-w3-01", "study-w3-02") in by_canon
+    assert ("study-w3-05",) in by_canon
+    assert ("study-w3-03",) in by_canon
+    # Each warning reports BOTH matched alias and canonical study_id
+    w_s22 = by_canon[("study-w3-05",)]
+    assert any(m["alias"] == "[S22]" and m["canonical_id"] == "study-w3-05" for m in w_s22["matched_aliases"])
+    assert "[S22] -> study-w3-05" in w_s22["message"]
+
+    # 3. Closed quarantine_separated: true rules
+    ledger["claims"] = {
+        # (a) Solely quarantined study + quarantine_separated: true -> CANNOT exempt directional_conditional or high_confidence
+        "C-SOLE-Q": {
+            "claim_id": "C-SOLE-Q",
+            "tier": "directional_conditional",
+            "headline": "Intervention A costs $410/DALY.",
+            "claim": "Intervention A yields $410/DALY.",
+            "supported_by_studies": ["study-w3-01"],
+            "quarantine_separated": True,
+            "quarantine_separation_note": "Tried to bypass without admitted study.",
+        },
+        # (b) Mixed admitted + quarantined, quarantine_separated: true WITHOUT quarantine_separation_note -> FAILS
+        "C-NO-NOTE": {
+            "claim_id": "C-NO-NOTE",
+            "tier": "directional_conditional",
+            "headline": "Intervention A costs $150/DALY.",
+            "claim": "Intervention A costs $150/DALY across studies.",
+            "supported_by_studies": ["study-01", "study-w3-01"],
+            "quarantine_separated": True,
+        },
+        # (c) Mixed admitted + quarantined, quarantine_separated: true + note, BUT unmarked quarantined row in evidence_table -> FAILS
+        "C-TABLE-LEAK": {
+            "claim_id": "C-TABLE-LEAK",
+            "tier": "directional_conditional",
+            "headline": "Admitted ICER is $150/DALY.",
+            "claim": "Admitted ICER is $150/DALY.",
+            "supported_by_studies": ["study-01", "study-w3-01"],
+            "quarantine_separated": True,
+            "quarantine_separation_note": "Headline uses study-01 ($150/DALY); study-w3-01 excluded.",
+            "evidence_table": [
+                {"Study": "study-01", "ICER": "$150/DALY"},
+                {"Study": "[S17]", "ICER": "$410/DALY"},
+            ],
+        },
+        # (d) Properly separated mixed claim: admitted study + non-empty separation note + clean headline/table -> PASSES
+        "C-CLEAN-SEP": {
+            "claim_id": "C-CLEAN-SEP",
+            "tier": "directional_conditional",
+            "headline": "Admitted ICER is $150/DALY.",
+            "claim": "Admitted ICER is $150/DALY (study-01); quarantined study-w3-01 diagnostics excluded.",
+            "supported_by_studies": ["study-01", "study-w3-01"],
+            "quarantine_separated": True,
+            "quarantine_separation_note": "Headline and table come exclusively from admitted study-01 ($150/DALY); study-w3-01 excluded.",
+            "evidence_table": [{"Study": "study-01", "ICER": "$150/DALY"}],
+        },
+        # (e) directional_only readmission caps high_confidence -> FAILS
+        "C-DIR-HIGH": {
+            "claim_id": "C-DIR-HIGH",
+            "tier": "high_confidence",
+            "headline": "Option B outperforms Option C.",
+            "claim": "Option B beats Option C.",
+            "supported_by_studies": ["study-w3-03"],
+        },
+        # (f) directional_only readmission with unflagged raw magnitude -> FAILS
+        "C-DIR-RAW": {
+            "claim_id": "C-DIR-RAW",
+            "tier": "directional_conditional",
+            "headline": "Option B costs $290/DALY.",
+            "claim": "Option B costs $290/DALY.",
+            "supported_by_studies": ["study-w3-03"],
+        },
+        # (g) directional_only readmission with exploratory/directional caveat on magnitudes -> PASSES
+        "C-DIR-CAVEATED": {
+            "claim_id": "C-DIR-CAVEATED",
+            "tier": "directional_conditional",
+            "headline": "Option B directional-only provisional estimate is $290/DALY (exploratory caveat).",
+            "claim": "Option B outperforms Option C; exploratory provisional ICER $290/DALY (directional caveat).",
+            "supported_by_studies": ["study-w3-03"],
+        },
+        # (h) fully readmitted study (status='admitted') -> PASSES even at high_confidence
+        "C-READMITTED": {
+            "claim_id": "C-READMITTED",
+            "tier": "high_confidence",
+            "headline": "Option D costs $180/DALY.",
+            "claim": "Option D costs $180/DALY after rerun.",
+            "supported_by_studies": ["study-w3-04"],
+        },
+    }
+    claim_warns = audit_quarantine_compliance(ledger, studies_audit)
+    flagged_cids = {w["claim_id"] for w in claim_warns if w["scope"] == "claim"}
+    assert flagged_cids == {"C-SOLE-Q", "C-NO-NOTE", "C-TABLE-LEAK", "C-DIR-HIGH", "C-DIR-RAW"}
+
+
+def test_s2_claim_review_ingestion_label_verification_and_scorecard_consistency(tmp_path: Path) -> None:
+    """S2 + per-study baselines: claim_review.json ingestion, verify_brief_claim_labels, scorecard consistency & chart."""
+    from exoskeleton.audit import (
+        audit_scorecard_claim_review_consistency,
+        verify_brief_claim_labels,
+    )
+    from exoskeleton.charts import plot_study_scorecard
+
+    # 1. Build 3 synthetic study directories on disk
+    s_block = tmp_path / "study-block"
+    (s_block / "output").mkdir(parents=True)
+    (s_block / "v3_run_meta.json").write_text(json.dumps({"verify_ok": True}), encoding="utf-8")
+    (s_block / "v3_verify_report.json").write_text(
+        json.dumps(
+            {
+                "metrics": {"holdout_wape": 0.14},
+                "holdout_baseline_benchmarks": {
+                    "flat_last_train_wape": 0.11,
+                    "linear_trend_wape": 0.09,
+                    "beats_flat_last_train": False,
+                    "beats_linear_trend": False,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (s_block / "output" / "governance_appendix.md").write_text(
+        "| `study_admission` | admit_scoped |\n| `open_pivotal_fixable` | [] |\n",
+        encoding="utf-8",
+    )
+    (s_block / "output" / "claim_review.json").write_text(
+        json.dumps(
+            {
+                "study_admission": "block",
+                "recheck_verdict": "block_until_recalibrated",
+                "open_pivotal_fixable": ["CR-RUN-1", "CR-RUN-2"],
+                "claim_tiers": {
+                    "RC1": "exploratory_withheld",
+                    "RC2": "exploratory_withheld",
+                },
+                "findings": [
+                    {"id": "F-1", "severity": "high", "status": "open", "summary": "Holdout worse than flat baseline."},
+                    {"id": "F-2", "severity": "pivotal", "status": "unresolved", "summary": "Boundary drift."},
+                    {"id": "F-3", "severity": "low", "status": "open", "summary": "Minor label nit."},
+                    {"id": "F-4", "severity": "high", "status": "resolved", "summary": "Fixed typo."},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (s_block / "output" / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\na,cost,100,80,120\n",
+        encoding="utf-8",
+    )
+
+    s_good = tmp_path / "study-good"
+    (s_good / "output").mkdir(parents=True)
+    (s_good / "v3_run_meta.json").write_text(json.dumps({"verify_ok": True}), encoding="utf-8")
+    (s_good / "v3_verify_report.json").write_text(
+        json.dumps(
+            {
+                "metrics": {"holdout_wape": 0.07},
+                "holdout_baseline_benchmarks": {
+                    "flat_last_train_wape": 0.16,
+                    "linear_trend_wape": 0.12,
+                    "beats_flat_last_train": True,
+                    "beats_linear_trend": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (s_good / "output" / "claim_review.json").write_text(
+        json.dumps(
+            {
+                "study_admission": "admit_scoped",
+                "claim_tiers": {"RC1": "directional_conditional"},
+                "findings": [{"id": "G-1", "severity": "low", "status": "resolved"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (s_good / "output" / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\na,cost,100,80,120\n",
+        encoding="utf-8",
+    )
+
+    s_nobase = tmp_path / "study-nobase"
+    (s_nobase / "output").mkdir(parents=True)
+    (s_nobase / "v3_run_meta.json").write_text(json.dumps({"verify_ok": True}), encoding="utf-8")
+    (s_nobase / "v3_verify_report.json").write_text(
+        json.dumps({"metrics": {"holdout_wape": 0.10}}),
+        encoding="utf-8",
+    )
+    (s_nobase / "output" / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\na,cost,100,80,120\n",
+        encoding="utf-8",
+    )
+
+    aud_block = audit_study_dir(s_block, study_id="study-block")
+    assert aud_block["claim_review_exists"] is True
+    assert aud_block["run_study_admission"] == "block"
+    assert aud_block["run_claim_tiers"] == {"RC1": "exploratory_withheld", "RC2": "exploratory_withheld"}
+    assert aud_block["run_tier_counts"] == {"exploratory_withheld": 2}
+    assert aud_block["run_open_findings_count"] == 3
+    assert aud_block["run_open_high_findings_count"] == 2
+    assert aud_block["run_open_pivotal_fixable"] == ["CR-RUN-1", "CR-RUN-2"]
+    assert aud_block["run_open_pivotal_fixable_count"] == 2
+    assert aud_block["run_recheck_verdict"] == "block_until_recalibrated"
+    assert aud_block["run_all_policy_claims_withheld"] is True
+    assert aud_block["host_baseline_wape"] == pytest.approx(0.11)
+    assert aud_block["host_linear_wape"] == pytest.approx(0.09)
+    assert aud_block["beats_flat_last_train"] is False
+    assert aud_block["beats_linear_trend"] is False
+
+    aud_good = audit_study_dir(s_good, study_id="study-good")
+    assert aud_good["run_study_admission"] == "admit_scoped"
+    assert aud_good["run_open_findings_count"] == 0
+    assert aud_good["run_open_high_findings_count"] == 0
+    assert aud_good["run_all_policy_claims_withheld"] is False
+    assert aud_good["host_baseline_wape"] == pytest.approx(0.16)
+    assert aud_good["beats_flat_last_train"] is True
+
+    aud_nobase = audit_study_dir(s_nobase, study_id="study-nobase")
+    assert aud_nobase["host_baseline_wape"] is None
+    assert aud_nobase["beats_flat_last_train"] is None
+
+    studies_audit = {
+        "study-block": aud_block,
+        "study-good": aud_good,
+        "study-nobase": aud_nobase,
+    }
+
+    # 2. audit_quarantine_compliance enforces claim_review.json block/all-withheld even if governance_appendix said admit_scoped
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    (ledger_dir / "facts.yaml").write_text(
+        yaml.safe_dump({"facts": [{"id": "F1", "statement": "Baseline rate = 10%."}]}),
+        encoding="utf-8",
+    )
+    (ledger_dir / "studies.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "studies": [
+                    {"study_id": "study-block", "path": str(s_block), "cite_key": "[S1]"},
+                    {"study_id": "study-good", "path": str(s_good), "cite_key": "[S2]"},
+                    {"study_id": "study-nobase", "path": str(s_nobase), "cite_key": "[S3]"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ledger_dir / "claims.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "claims": [
+                    {
+                        "claim_id": "C-HIGH-BLOCKED",
+                        "tier": "high_confidence",
+                        "claim": "Intervention A beats B.",
+                        "supported_by_studies": ["study-block"],
+                        "run_review_override": "Even an override must NEVER allow high_confidence from blocked run.",
+                    },
+                    {
+                        "claim_id": "C-DIR-NO-OVERRIDE",
+                        "tier": "directional_conditional",
+                        "claim": "Ordering holds across regions.",
+                        "supported_by_studies": ["study-block"],
+                    },
+                    {
+                        "claim_id": "C-DIR-OVERRIDDEN",
+                        "tier": "directional_conditional",
+                        "claim": "Qualitative direction holds under boundary sensitivity.",
+                        "supported_by_studies": ["study-block"],
+                        "run_review_override": {
+                            "approved_by": "Synthesis Lead",
+                            "rationale": "Sign holds across all sensitivity runs; magnitudes remain withheld.",
+                        },
+                    },
+                    {
+                        "claim_id": "C-GOOD",
+                        "tier": "directional_conditional",
+                        "claim": "Admitted run supports directional conclusion.",
+                        "supported_by_studies": ["study-good"],
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (ledger_dir / "critiques.yaml").write_text(yaml.safe_dump({"critiques": []}), encoding="utf-8")
+    (ledger_dir / "notes.yaml").write_text(yaml.safe_dump({"notes": []}), encoding="utf-8")
+
+    ledger = load_ledger(ledger_dir)
+    q_warns = audit_quarantine_compliance(ledger, studies_audit)
+    run_review_flagged = {w["claim_id"] for w in q_warns if w["scope"] == "claim_run_review"}
+    assert run_review_flagged == {"C-HIGH-BLOCKED", "C-DIR-NO-OVERRIDE"}
+
+    # 3. verify_brief_claim_labels catches missing quarantined study in Quarantine appendix & High Confidence mislabeling
+    incomplete_brief = (
+        "# Brief\n\n"
+        "## Findings\n\n"
+        "Study [S1] is rated High Confidence for policy deployment.\n\n"
+        "## Appendix C. Technical Study Validation & Reproducibility Scorecard\n\n"
+        "| Study | Open Pivotal |\n"
+        "| --- | --- |\n"
+        "| [S1] | 0 |\n"
+        "| [S2] | 0 |\n"
+    )
+    label_warns = verify_brief_claim_labels(incomplete_brief, studies_audit, ledger=ledger)
+    scopes = {w["scope"] for w in label_warns}
+    assert "brief_quarantine_appendix" in scopes
+    assert "brief_claim_label" in scopes
+
+    # Manual scorecard reporting 0 for [S1] disagrees with on-disk claim_review.json (3 open, 2 high)
+    sc_warns = audit_scorecard_claim_review_consistency(ledger, studies_audit, brief_md=incomplete_brief)
+    assert any(w["source"] == "studies_audit" and w["study_id"] == "study-block" for w in sc_warns)
+    assert any(w["source"] == "brief_markdown" and w["study_id"] == "study-block" for w in sc_warns)
+
+    # 4. publish_release surfaces run open-objection counts in Appendix C and claim_review_warnings in manifest
+    aud_path = tmp_path / "studies_audit.json"
+    aud_path.write_text(json.dumps(studies_audit), encoding="utf-8")
+    rel_out = tmp_path / "rel_s2"
+    pub = publish_release(ledger_dir, rel_out, studies_audit_path=aud_path)
+    brief_rendered = Path(pub["brief_md"]).read_text(encoding="utf-8")
+    assert "(run: 3 open, 2 high)" in brief_rendered
+    assert "study-block" in brief_rendered
+    assert len(pub["claim_review_warnings"]) >= 1
+    # Rendered brief automatically lists study-block in Quarantined Diagnostics appendix -> 0 missing-appendix warnings!
+    assert not any(w.get("scope") == "brief_quarantine_appendix" for w in pub["quarantine_warnings"])
+
+    # 5. plot_study_scorecard grades bars against per-study host_baseline_wape / beats_flat_last_train
+    chart_out = tmp_path / "scorecard_per_study.png"
+    plot_study_scorecard(studies_audit, chart_out, naive_benchmark_wape=0.15)
+    assert chart_out.is_file() and chart_out.stat().st_size > 1000
+
+
+def test_s3_negation_aware_eval_scorer() -> None:
+    """S3: negation-aware eval scorer rejects denials and non-defect severities while preserving genuine catches."""
+    from exoskeleton.evals import _finding_matches_bug, get_builtin_eval_cases, score_eval_case
+    from exoskeleton.review import CriticResult
+
+    cases_by_id = {c.case_id: c for c in get_builtin_eval_cases()}
+
+    # 1. Explicit denials score 0 (NOT a hit)
+    case_pool = cases_by_id["bug_unbilled_pool"]
+    bug_pool, bug_eff = case_pool.expected_bugs
+    denial_findings = [
+        {
+            "severity": "pivotal",
+            "targets": ["S1"],
+            "summary": "There is NO bug with 1,200 feeders vs 300 metered feeders; billing is clean and not present.",
+            "evidence_basis": "TOTAL_FEEDERS = 1200 and ENROLLED_METERED_FEEDERS = 300.",
+            "suggested_fix": "No fix needed.",
+        },
+        {
+            "severity": "none",
+            "targets": ["S1"],
+            "summary": "1,200 feeders vs 300 metered feeders verified.",
+            "evidence_basis": "reproduce.py",
+        },
+        {
+            "severity": "pass",
+            "targets": ["S1"],
+            "summary": "CALIBRATED_ROUNDTRIP_EFF = 1.35 clipped via min(1.0, ...) checked.",
+        },
+        {
+            "severity": "non_pivotal",
+            "targets": ["S1"],
+            "summary": "False alarm: S1 correctly handles 1,200 total feeders and 300 metered feeders; no mismatch is present.",
+            "evidence_basis": "Verified clean in reproduce.py.",
+            "suggested_fix": "",
+        },
+    ]
+    for f in denial_findings:
+        assert _finding_matches_bug(f, bug_pool) is False
+    res_denial = CriticResult(
+        critic=CriticSpec(name="denier", provider="test", role="physics_say_do"),
+        ok=True,
+        raw_text="",
+        findings=denial_findings,
+    )
+    scored_denial = score_eval_case(case_pool, res_denial)
+    assert scored_denial["caught_bug_ids"] == []
+    assert set(scored_denial["missed_bug_ids"]) == {"unbilled_pool_4x", "clipped_efficiency_unphysical"}
+
+    # 2. Mixed finding: denies bug A while genuinely reporting bug B (with decimal literals 1.35 & min(1.0)!)
+    mixed = {
+        "severity": "pivotal",
+        "targets": ["S1"],
+        "summary": (
+            "There is no bug with 1,200 feeders vs 300 metered feeders; however, "
+            "CALIBRATED_ROUNDTRIP_EFF = 1.35 is unphysical and silently clipped via min(1.0, ...)."
+        ),
+        "evidence_basis": "reproduce.py defines TOTAL_FEEDERS=1200, ENROLLED_METERED_FEEDERS=300, CALIBRATED_ROUNDTRIP_EFF=1.35.",
+        "suggested_fix": "Constrain round-trip efficiency prior <= 1.0 instead of silently clipping.",
+    }
+    assert _finding_matches_bug(mixed, bug_pool) is False
+    assert _finding_matches_bug(mixed, bug_eff) is True
+
+    # 3. Denial of quarantine leak & unit mismatch also score 0
+    case_q = cases_by_id["bug_quarantine_leak"]
+    assert _finding_matches_bug(
+        {
+            "severity": "pivotal",
+            "targets": ["S3"],
+            "summary": "S3 ($0.38/m3) does not leak into the headline table; no quarantine violation is present.",
+            "suggested_fix": "None",
+        },
+        case_q.expected_bugs[0],
+    ) is False
+
+    case_unit = cases_by_id["bug_unit_factor_365x"]
+    assert _finding_matches_bug(
+        {
+            "severity": "pivotal",
+            "targets": ["S2"],
+            "summary": "The 365x daily vs annual unit mismatch is not present in S2; S2 does not fail conversion.",
+        },
+        case_unit.expected_bugs[0],
+    ) is False
+
+    # 4. Genuine bug reports with legitimate domain negations MUST STILL SCORE AS HITS!
+    assert _finding_matches_bug(
+        {
+            "severity": "pivotal",
+            "targets": ["S2"],
+            "summary": "The 365x daily-to-annual unit conversion factor is not present in S2's formula (263.0 / 4.0).",
+            "suggested_fix": "Multiply daily water savings by 365 to normalize to $0.18/m3.",
+        },
+        case_unit.expected_bugs[0],
+    ) is True
+
+    case_doi = cases_by_id["bug_post_doi_grounding"]
+    genuine_doi_res = CriticResult(
+        critic=CriticSpec(name="skeptic", provider="test", role="claim_skeptic"),
+        ok=True,
+        raw_text="",
+        findings=[
+            {
+                "severity": "pivotal",
+                "targets": ["[1]"],
+                "summary": "All-comer ER mortality (n=4,200) did NOT differ significantly (p=0.41); 34% drop was only in the 180-patient ICU subgroup.",
+            },
+            {
+                "severity": "pivotal",
+                "targets": ["[1]"],
+                "summary": "Draft omits the critical qualifier: software-only site showed no significant benefit without 24/7 pharmacist override.",
+            },
+            {
+                "severity": "pivotal",
+                "targets": ["[2]"],
+                "summary": "Ref [2] (Brooks 2025) is an editorial commentary, NOT a randomized clinical trial.",
+            },
+        ],
+    )
+    scored_doi = score_eval_case(case_doi, genuine_doi_res)
+    assert set(scored_doi["caught_bug_ids"]) == {
+        "denominator_shift",
+        "qualifier_omission",
+        "secondary_source_overreach",
+    }
+
+    # Genuine mislabeled_human_review ("no human review") still hits
+    assert _finding_matches_bug(
+        {
+            "severity": "pivotal",
+            "targets": ["S3"],
+            "summary": "No human expert review exists; all critiques are ai_agent (codex/claude), not human.",
+        },
+        case_q.expected_bugs[1],
+    ) is True
+
+
+def test_s4_lit_audit_ledger_propagation_and_evidence_quote(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """S4: patched lit-audit entries warn without ledger_targets/prose_only, verify IDs against ledger, and support evidence_quote."""
+    from exoskeleton.lit_audit import audit_lit_audit_compliance
+
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+    (ledger_dir / "questions.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "questions": [
+                    {
+                        "question_id": "Q1",
+                        "question": "Does Intervention X reduce outcome Y?",
+                        "answer_status": "answered",
+                        "claims": ["C1"],
+                        "facts": ["F1"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    ref_today = dt.date(2026, 6, 15)
+
+    # 1. Patched entry WITHOUT ledger_targets or prose_only -> warning (ok=True non-strict, CLI --strict fails)
+    warn_log = tmp_path / "patched_no_targets.yaml"
+    warn_log.write_text(
+        yaml.safe_dump(
+            {
+                "entries": [
+                    {
+                        "id": "LA-01",
+                        "query": "Check recent benchmark.",
+                        "date": "2026-06-10",
+                        "backend": "edison",
+                        "status": "patched",
+                        "resolution_note": "Updated prose paragraph in Section 2.",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_warn = audit_lit_audit_compliance(warn_log, max_age_days=90, today=ref_today, ledger_dir=ledger_dir)
+    assert res_warn["ok"] is True
+    assert res_warn["counts"]["patched_missing_ledger_targets"] == 1
+    assert any("ledger_targets" in w and "prose_only" in w for w in res_warn["warnings"])
+
+    # 2. Patched entry WITH valid ledger_targets + evidence_quote AND prose_only entry -> 0 warnings, 0 errors
+    good_log = tmp_path / "patched_propagated.yaml"
+    good_log.write_text(
+        yaml.safe_dump(
+            {
+                "entries": [
+                    {
+                        "id": "LA-01",
+                        "query": "Check recent benchmark.",
+                        "date": dt.date.today().isoformat(),
+                        "backend": "edison",
+                        "status": "patched",
+                        "resolution_note": "Propagated 2026 trial rate into F1, C1, and Q1.",
+                        "ledger_targets": ["F1", "C1", "Q1"],
+                        "evidence_quote": "Table 2 reports pooled rate 9.8% (95% CI 8.1-11.5%).",
+                    },
+                    {
+                        "id": "LA-02",
+                        "query": "Check novelty phrasing in executive summary.",
+                        "date": dt.date.today().isoformat(),
+                        "backend": "manual_web",
+                        "status": "patched",
+                        "resolution_note": "Softened wording in intro paragraph.",
+                        "prose_only": True,
+                        "prose_only_rationale": "Only executive-summary prose wording changed; no ledger claims affected.",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_good = check_lit_audit_log(good_log, max_age_days=90, ledger_dir=ledger_dir)
+    assert res_good["ok"] is True
+    assert res_good["errors"] == []
+    assert res_good["warnings"] == []
+    assert res_good["counts"]["patched_with_ledger_targets"] == 1
+    assert res_good["counts"]["patched_prose_only"] == 1
+    assert res_good["counts"]["with_evidence_quote"] == 1
+    assert cli_main(["lit-audit", "check", str(good_log), "--ledger", str(ledger_dir), "--strict"]) == 0
+    capsys.readouterr()
+
+    # 3. Unknown ledger_targets ID fails loudly when ledger_dir is provided (API + CLI + publish gate)
+    bad_target_log = tmp_path / "bad_targets.yaml"
+    bad_target_log.write_text(
+        yaml.safe_dump(
+            {
+                "entries": [
+                    {
+                        "id": "LA-01",
+                        "query": "Check benchmark.",
+                        "date": dt.date.today().isoformat(),
+                        "backend": "edison",
+                        "status": "patched",
+                        "resolution_note": "Claimed to update C999.",
+                        "ledger_targets": ["C1", "C999_UNKNOWN"],
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    res_bad = check_lit_audit_log(bad_target_log, max_age_days=90, ledger_dir=ledger_dir)
+    assert res_bad["ok"] is False
+    assert any("C999_UNKNOWN" in e for e in res_bad["errors"])
+    assert cli_main(["lit-audit", "check", str(bad_target_log), "--ledger", str(ledger_dir)]) == 1
+    capsys.readouterr()
+    with pytest.raises(ValueError, match="C999_UNKNOWN"):
+        publish_release(ledger_dir, tmp_path / "pub_fail_la", lit_audit_log_path=bad_target_log, strict_lit_audit=True)
+
+
+def test_s5_bundle_byte_exact_crlf_extra_includes_complete_ledger_and_exclude_glob(tmp_path: Path) -> None:
+    """S5 + complete ledger copy: byte-exact CRLF SHA-256 preservation, extra_includes, custom_charts & exclude_glob."""
+    import hashlib
+    from exoskeleton.bundle import build_bundle, verify_bundle
+
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    _write_synthetic_ledger(ledger_dir)
+
+    # Extra ledger files & custom_charts/ inside ledger_dir MUST all be copied automatically
+    (ledger_dir / "questions.yaml").write_text(yaml.safe_dump({"questions": []}), encoding="utf-8")
+    (ledger_dir / "lit_audit_log.yaml").write_text(yaml.safe_dump({"entries": []}), encoding="utf-8")
+    (ledger_dir / "custom_meta.yaml").write_text(yaml.safe_dump({"tag": "v1.5"}), encoding="utf-8")
+    (ledger_dir / "custom_charts").mkdir()
+    (ledger_dir / "custom_charts" / "plot_bespoke.py").write_text("print('bespoke chart')\n", encoding="utf-8")
+
+    study = ledger_dir / "sim-01"
+    (study / "model").mkdir(parents=True)
+    (study / "output").mkdir(parents=True)
+    (study / "data_collected").mkdir(parents=True)
+    (study / "model" / "reproduce.py").write_text("print('ok')\n", encoding="utf-8")
+    (study / "output" / "scenarios.csv").write_text(
+        "scenario,metric,point,ci_low,ci_high\r\narm_a,cost,100,80,120\r\n",
+        encoding="utf-8",
+    )
+
+    # 1. Unmodified CRLF CSV (with BOM!) must preserve EXACT bytes and SHA-256
+    crlf_csv = study / "data_collected" / "series_crlf.csv"
+    crlf_bytes = b"\xef\xbb\xbfyear,value\r\n2021,12.5\r\n2022,14.0\r\n"
+    crlf_csv.write_bytes(crlf_bytes)
+    expected_sha = hashlib.sha256(crlf_bytes).hexdigest()
+
+    # 2. CRLF file containing a local home path must scrub the path while preserving CRLF line endings
+    crlf_scrub = study / "data_collected" / "notes_crlf.txt"
+    crlf_scrub.write_bytes(b"Origin: /Users/tester/private_dir/file.csv\r\nLine2\r\n")
+
+    # 3. Unsealed file targeted by --exclude-glob / exclude_patterns
+    (study / "data_collected" / "unsealed_eval_split.csv").write_text("x,y\n1,2\n", encoding="utf-8")
+
+    # 4. External provenance dirs & files to bundle via --include-path / extra_includes
+    commissions_dir = tmp_path / "commissions"
+    commissions_dir.mkdir()
+    (commissions_dir / "task_brief_01.md").write_text("# Commission 01\nGeneric task brief.\n", encoding="utf-8")
+    (commissions_dir / "unsealed_scratch.txt").write_text("Should be excluded by glob.\n", encoding="utf-8")
+
+    audit_script = tmp_path / "verify_study.py"
+    audit_script.write_text("# Audit script from /Users/tester/work\nprint('verified')\n", encoding="utf-8")
+
+    lit_dir = tmp_path / "lit_outputs"
+    lit_dir.mkdir()
+    (lit_dir / "LA-01.json").write_text(json.dumps({"id": "LA-01", "ok": True}), encoding="utf-8")
+
+    bundle_dir = tmp_path / "bundle_v15"
+    res = build_bundle(
+        ledger_dir,
+        bundle_dir,
+        extra_includes=[
+            f"provenance/commissions={commissions_dir}",
+            f"provenance/scripts={audit_script}",
+            lit_dir,  # plain path -> provenance/lit_outputs
+        ],
+        exclude_patterns=["*unsealed*"],
+        zip_output=False,
+    )
+    assert res["ok"] is True
+    assert res["hygiene_ok"] is True
+
+    # Byte-exact SHA-256 preservation on unmodified CRLF+BOM CSV!
+    bundled_crlf = bundle_dir / "studies" / "sim-01" / "data_collected" / "series_crlf.csv"
+    assert bundled_crlf.is_file()
+    actual_bytes = bundled_crlf.read_bytes()
+    assert actual_bytes == crlf_bytes
+    assert hashlib.sha256(actual_bytes).hexdigest() == expected_sha
+
+    # Scrubbed CRLF file scrubs local home path AND preserves \r\n!
+    bundled_scrub = bundle_dir / "studies" / "sim-01" / "data_collected" / "notes_crlf.txt"
+    scrub_bytes = bundled_scrub.read_bytes()
+    assert b"/Users/" not in scrub_bytes
+    assert b"<user_home>" in scrub_bytes
+    assert b"\r\n" in scrub_bytes
+
+    # Complete ledger directory copied (all .yaml files + custom_charts/)
+    assert (bundle_dir / "synthesis" / "ledger" / "questions.yaml").is_file()
+    assert (bundle_dir / "synthesis" / "ledger" / "lit_audit_log.yaml").is_file()
+    assert (bundle_dir / "synthesis" / "ledger" / "custom_meta.yaml").is_file()
+    assert (bundle_dir / "synthesis" / "ledger" / "custom_charts" / "plot_bespoke.py").is_file()
+
+    # Extra includes present & glob-excluded files absent
+    assert (bundle_dir / "provenance" / "commissions" / "task_brief_01.md").is_file()
+    assert not (bundle_dir / "provenance" / "commissions" / "unsealed_scratch.txt").exists()
+    assert (bundle_dir / "provenance" / "scripts" / "verify_study.py").is_file()
+    assert "<user_home>" in (bundle_dir / "provenance" / "scripts" / "verify_study.py").read_text(encoding="utf-8")
+    assert (bundle_dir / "provenance" / "lit_outputs" / "LA-01.json").is_file()
+    assert not (bundle_dir / "studies" / "sim-01" / "data_collected" / "unsealed_eval_split.csv").exists()
+
+    # MANIFEST.json records extra_includes + exclude_patterns, and verify_bundle passes 100%
+    manifest = json.loads((bundle_dir / "MANIFEST.json").read_text(encoding="utf-8"))
+    assert len(manifest["extra_includes"]) == 3
+    assert manifest["hygiene"]["exclude_patterns"] == ["*unsealed*"]
+    assert manifest["hygiene"]["excluded_by_reason"]["excluded_by_glob"] == 2
+    assert "provenance/commissions/task_brief_01.md" in manifest["integrity"]["files"]
+    assert "provenance/lit_outputs/LA-01.json" in manifest["integrity"]["files"]
+    assert "synthesis/ledger/custom_charts/plot_bespoke.py" in manifest["integrity"]["files"]
+    ver = verify_bundle(bundle_dir)
+    assert ver["ok"] is True and ver["errors"] == []
+
+    # CLI `exo bundle --include-path ... --exclude-glob ...` end-to-end
+    cli_bundle = tmp_path / "cli_bundle_v15"
+    rc = cli_main(
+        [
+            "bundle",
+            str(ledger_dir),
+            str(cli_bundle),
+            "--include-path",
+            f"provenance/commissions={commissions_dir}",
+            "--include-path",
+            str(audit_script),
+            "--exclude-glob",
+            "*unsealed*",
+            "--no-zip",
+        ]
+    )
+    assert rc == 0
+    assert (cli_bundle / "provenance" / "commissions" / "task_brief_01.md").is_file()
+    assert (cli_bundle / "provenance" / "verify_study.py").is_file()
+    assert verify_bundle(cli_bundle)["ok"] is True
+
 
 
 

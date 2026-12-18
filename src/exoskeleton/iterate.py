@@ -121,6 +121,7 @@ class IterateResult:
     approved_patches: int = 0
     revised_patches: int = 0
     rejected_patches: int = 0
+    missing_verdict_rejected: int = 0
     restored_patches: int = 0
     applied: bool = False
     validation_errors: list[str] = field(default_factory=list)
@@ -748,21 +749,33 @@ def resolve_final_patch_plan(
         if isinstance(v, dict) and v.get("patch_id"):
             verdict_by_id[str(v["patch_id"]).strip()] = v
 
-    approved = revised = rejected = 0
+    approved = revised = rejected = missing_verdict_rejected = 0
+    missing_verdict_patch_ids: list[str] = []
     final_claim_patches: list[dict[str, Any]] = []
     final_new_critiques: list[dict[str, Any]] = []
     final_critique_updates: list[dict[str, Any]] = []
     final_new_notes: list[dict[str, Any]] = []
 
     def _process(items: Sequence[dict[str, Any]], kind: str) -> list[dict[str, Any]]:
-        nonlocal approved, revised, rejected
+        nonlocal approved, revised, rejected, missing_verdict_rejected
         kept: list[dict[str, Any]] = []
         for idx, item in enumerate(items, start=1):
             if not isinstance(item, dict):
                 continue
             pid = str(item.get("patch_id") or f"{kind}-{idx}").strip()
             v = verdict_by_id.get(pid)
-            decision = str(v.get("verdict") if v else "approve").strip().lower()
+            # Fail-closed: missing or invalid gatekeeper verdicts are ALWAYS rejected
+            raw_verdict = v.get("verdict") if isinstance(v, dict) else None
+            decision = (
+                str(raw_verdict).strip().lower()
+                if (raw_verdict is not None and not isinstance(raw_verdict, bool))
+                else ""
+            )
+            if decision not in ("approve", "revise", "reject"):
+                rejected += 1
+                missing_verdict_rejected += 1
+                missing_verdict_patch_ids.append(pid)
+                continue
             if decision == "reject":
                 rejected += 1
                 continue
@@ -822,8 +835,11 @@ def resolve_final_patch_plan(
             "approved": approved,
             "revised": revised,
             "rejected": rejected,
+            "missing_verdict_rejected": missing_verdict_rejected,
             "restored": restored_count,
         },
+        "missing_verdict_rejected": missing_verdict_rejected,
+        "missing_verdict_patch_ids": missing_verdict_patch_ids,
         "claim_patches": final_claim_patches,
         "new_critiques": final_new_critiques,
         "critique_updates": final_critique_updates,
@@ -1092,8 +1108,13 @@ def format_iteration_report(
             f"- **Gatekeeper patch outcomes:** "
             f"{counts.get('approved', 0)} approved · "
             f"{counts.get('revised', 0)} revised · "
-            f"{counts.get('rejected', 0)} rejected (false positives retracted) · "
-            f"{counts.get('restored', 0)} restored"
+            f"{counts.get('rejected', 0)} rejected"
+            + (
+                f" ({counts.get('missing_verdict_rejected', 0)} fail-closed missing/invalid verdict)"
+                if counts.get("missing_verdict_rejected", 0)
+                else " (false positives retracted)"
+            )
+            + f" · {counts.get('restored', 0)} restored"
         ),
         "",
         "## 1. Stage 1a Triage Tickets Issued",
@@ -1442,6 +1463,7 @@ def run_hybrid_iteration(
         approved_patches=int(counts.get("approved", 0)),
         revised_patches=int(counts.get("revised", 0)),
         rejected_patches=int(counts.get("rejected", 0)),
+        missing_verdict_rejected=int(counts.get("missing_verdict_rejected", 0)),
         restored_patches=int(counts.get("restored", 0)),
         applied=applied_any,
         validation_errors=validation_errors,

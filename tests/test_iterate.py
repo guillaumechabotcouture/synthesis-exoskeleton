@@ -458,10 +458,119 @@ def test_resolve_final_patch_plan_revise_merges_fields() -> None:
         ]
     }
     plan = resolve_final_patch_plan(proposal, gatekeeper)
-    assert plan["counts"] == {"approved": 0, "revised": 1, "rejected": 0, "restored": 0}
+    assert plan["counts"] == {
+        "approved": 0,
+        "revised": 1,
+        "rejected": 0,
+        "missing_verdict_rejected": 0,
+        "restored": 0,
+    }
+    assert plan["missing_verdict_rejected"] == 0
+    assert plan["missing_verdict_patch_ids"] == []
     fields = plan["claim_patches"][0]["fields"]
     assert fields["headline"] == "Exact unit ($20 course)."
     assert fields["caveats"] == "Keep caveat."
+
+
+def test_resolve_final_patch_plan_fail_closed_on_missing_or_invalid_verdicts(tmp_path: Path) -> None:
+    """Missing or invalid gatekeeper verdicts MUST fail closed (rejected), never default to approve."""
+    proposal = {
+        "claim_patches": [
+            {"patch_id": "P-OK", "claim_id": "C1", "fields": {"headline": "Approved update."}},
+            {"patch_id": "P-MISSING", "claim_id": "C1", "fields": {"headline": "Omitted by gatekeeper."}},
+            {"patch_id": "P-NULL", "claim_id": "C2", "fields": {"headline": "Null verdict."}},
+            {"patch_id": "P-EMPTY", "claim_id": "C2", "fields": {"headline": "Blank verdict."}},
+            {"patch_id": "P-BOGUS", "claim_id": "C2", "fields": {"headline": "Unknown verdict string."}},
+            {"patch_id": "P-BOOL", "claim_id": "C2", "fields": {"headline": "Boolean verdict."}},
+            {"patch_id": "P-REJ", "claim_id": "C2", "fields": {"headline": "Explicitly rejected."}},
+        ]
+    }
+    gatekeeper = {
+        "patch_verdicts": [
+            {"patch_id": "P-OK", "verdict": "approve", "verification_receipt": "sim-01/model/reproduce.py:L1"},
+            {"patch_id": "P-NULL", "verdict": None},
+            {"patch_id": "P-EMPTY", "verdict": "   "},
+            {"patch_id": "P-BOGUS", "verdict": "maybe"},
+            {"patch_id": "P-BOOL", "verdict": True},
+            {"patch_id": "P-REJ", "verdict": "reject"},
+        ]
+    }
+    plan = resolve_final_patch_plan(proposal, gatekeeper)
+    assert plan["counts"] == {
+        "approved": 1,
+        "revised": 0,
+        "rejected": 6,
+        "missing_verdict_rejected": 5,
+        "restored": 0,
+    }
+    assert plan["missing_verdict_rejected"] == 5
+    assert plan["missing_verdict_patch_ids"] == ["P-MISSING", "P-NULL", "P-EMPTY", "P-BOGUS", "P-BOOL"]
+    assert [cp["patch_id"] for cp in plan["claim_patches"]] == ["P-OK"]
+
+    # End-to-end iteration run propagates missing_verdict_rejected into IterateResult & ITERATION_REPORT.md
+    ledger_dir, studies_root = _write_synthetic_project(tmp_path)
+    out_dir = tmp_path / "iter_fail_closed"
+
+    def _omitting_gatekeeper_runner(prompt: str, call: StageCall) -> str:
+        if call.stage == "triage":
+            return json.dumps(
+                {
+                    "direct_fixes": [
+                        {
+                            "severity": "non_pivotal",
+                            "targets": ["C1"],
+                            "summary": "Check cost figure.",
+                            "evidence_basis": "F1",
+                            "suggested_fix": "Adjust C1.",
+                        }
+                    ],
+                    "tickets": [],
+                }
+            )
+        if call.stage == "patcher":
+            return json.dumps(
+                {
+                    "claim_patches": [
+                        {
+                            "patch_id": "P-OMITTED",
+                            "claim_id": "C1",
+                            "fields": {"headline": "Unverified edit."},
+                            "receipt_ids": ["R-D1"],
+                            "rationale": "Test fail-closed.",
+                        }
+                    ],
+                    "new_critiques": [],
+                    "critique_updates": [],
+                    "new_notes": [],
+                    "explicitly_rejected": [],
+                }
+            )
+        if call.stage == "gatekeeper":
+            return json.dumps(
+                {
+                    "overall_verdict": "pass",
+                    "patch_verdicts": [],
+                    "restored_patches": [],
+                    "retracted_findings": [],
+                    "residual_risks": [],
+                }
+            )
+        raise AssertionError(f"Unexpected stage: {call}")
+
+    res = run_hybrid_iteration(
+        ledger_dir,
+        studies_root,
+        out_dir,
+        config=IterateConfig(include_wildcard=False, apply=True),
+        runner_override=_omitting_gatekeeper_runner,
+    )
+    assert res.ok is True
+    assert res.approved_patches == 0
+    assert res.rejected_patches == 1
+    assert res.missing_verdict_rejected == 1
+    assert "fail-closed missing/invalid verdict" in res.report_path.read_text(encoding="utf-8")
+    # Unverified patch MUST NOT have been applied to C1 on disk!
+    assert "$140/unit" in load_ledger(ledger_dir)["claims"]["C1"]["headline"]
 
 
 def test_cli_iterate_help_exits_zero() -> None:

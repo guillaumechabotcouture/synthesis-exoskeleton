@@ -19,6 +19,7 @@ Fail-closed hygiene rules strictly scrub/exclude:
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import re
@@ -26,7 +27,7 @@ import shutil
 import zipfile
 from collections import Counter
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
 
 import yaml
@@ -196,6 +197,81 @@ def sanitize_local_paths(text: str, *, extra_replacements: Sequence[tuple[str, s
     return out
 
 
+def _matches_exclude_patterns(
+    src: Path,
+    rel_to: Path | None,
+    exclude_patterns: Sequence[str],
+) -> bool:
+    if not exclude_patterns:
+        return False
+    rel_posix = (
+        src.relative_to(rel_to).as_posix()
+        if (rel_to is not None and src.is_relative_to(rel_to))
+        else src.name
+    )
+    rel_pure = PurePosixPath(rel_posix)
+    for raw_pat in exclude_patterns:
+        pat = str(raw_pat or "").strip()
+        if not pat:
+            continue
+        if (
+            fnmatch.fnmatch(src.name, pat)
+            or fnmatch.fnmatch(rel_posix, pat)
+            or rel_pure.match(pat)
+        ):
+            return True
+    return False
+
+
+_RESERVED_BUNDLE_ROOT_FILES = frozenset({"manifest.json", "ai_readme.md", "reproduce.md"})
+
+
+def _safe_relative_bundle_dest(raw_dest: str) -> PurePosixPath:
+    s = str(raw_dest or "").strip()
+    if not s or "\x00" in s or "\\" in s or s.startswith("/"):
+        raise ValueError(f"Unsafe bundle destination path: {raw_dest!r}")
+    p = PurePosixPath(s.rstrip("/"))
+    if not p.parts or any(part in ("", ".", "..") for part in p.parts):
+        raise ValueError(f"Unsafe bundle destination path: {raw_dest!r}")
+    if len(p.parts) == 1 and p.parts[0].lower() in _RESERVED_BUNDLE_ROOT_FILES:
+        raise ValueError(f"Cannot overwrite reserved bundle file via extra_includes: {raw_dest!r}")
+    return p
+
+
+def _parse_extra_includes(
+    extra_includes: dict[str, Path | str] | Sequence[Path | str] | None,
+) -> list[tuple[str | None, Path]]:
+    """Normalize programmatic or CLI `extra_includes` into `(explicit_dest_or_None, src_path)` pairs."""
+    if not extra_includes:
+        return []
+    parsed: list[tuple[str | None, Path]] = []
+    if isinstance(extra_includes, dict):
+        for raw_dest, raw_src in extra_includes.items():
+            dest_clean = str(raw_dest).strip()
+            _safe_relative_bundle_dest(dest_clean)
+            parsed.append((dest_clean, Path(raw_src)))
+        return parsed
+
+    for item in extra_includes:
+        if isinstance(item, Path):
+            parsed.append((None, item))
+        else:
+            raw_s = str(item).strip()
+            if not raw_s:
+                continue
+            if "=" in raw_s and not Path(raw_s).exists():
+                raw_dest, raw_src = raw_s.split("=", 1)
+                dest_clean = raw_dest.strip()
+                src_clean = raw_src.strip()
+                if not dest_clean or not src_clean:
+                    raise ValueError(f"Invalid include-path spec (expected SRC or DEST=SRC): {item!r}")
+                _safe_relative_bundle_dest(dest_clean)
+                parsed.append((dest_clean, Path(src_clean)))
+            else:
+                parsed.append((None, Path(raw_s)))
+    return parsed
+
+
 def _copy_if_safe(
     src: Path,
     dst: Path,
@@ -206,6 +282,7 @@ def _copy_if_safe(
     max_bytes: int | None = None,
     sanitize_replacements: Sequence[tuple[str, str]] = (),
     excluded_counter: Counter[str] | None = None,
+    exclude_patterns: Sequence[str] = (),
 ) -> bool:
     bound = confine_root if confine_root is not None else rel_to
     if _is_symlink_or_escapes_root(src, bound):
@@ -214,6 +291,11 @@ def _copy_if_safe(
         return False
 
     if not src.is_file():
+        return False
+
+    if _matches_exclude_patterns(src, rel_to, exclude_patterns):
+        if excluded_counter is not None:
+            excluded_counter["excluded_by_glob"] += 1
         return False
 
     reason = _forbidden_reason(src, rel_to=rel_to)
@@ -241,18 +323,25 @@ def _copy_if_safe(
 
     if src.suffix.lower() in TEXT_SCAN_EXTS:
         try:
-            raw_text = src.read_text(encoding="utf-8", errors="ignore")
+            raw_bytes = src.read_bytes()
         except OSError:
             if excluded_counter is not None:
                 excluded_counter["unreadable"] += 1
             return False
+        raw_text = raw_bytes.decode("utf-8", errors="ignore")
         if _contains_secret(raw_text) is not None:
             if excluded_counter is not None:
                 excluded_counter["secret_detected"] += 1
             return False
         sanitized = sanitize_local_paths(raw_text, extra_replacements=sanitize_replacements)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(sanitized, encoding="utf-8")
+        if sanitized == raw_text:
+            # Byte-exact preservation (CRLF, BOM, exact SHA-256) whenever no path needed scrubbing
+            shutil.copy2(src, dst)
+            return True
+        # Preserve original line endings (\r\n vs \n) when local paths are scrubbed
+        with dst.open("w", encoding="utf-8", newline="") as fh:
+            fh.write(sanitized)
         return True
 
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -392,6 +481,7 @@ def _render_ai_readme(
     data_files_copied: int,
     excluded_count: int,
     max_data_file_mb: float,
+    extra_includes_manifest: list[dict[str, Any]] | None = None,
 ) -> str:
     n_studies = len(studies_manifest)
     h_cr = review_provenance.get("human_critiques", 0)
@@ -427,6 +517,10 @@ def _render_ai_readme(
         f"| `synthesis/{brief_stem}.md` (and `.docx` if built) | Synthesis readout brief | Humans & AI |\n"
         if brief_stem
         else ""
+    )
+    extra_inc_rows = "".join(
+        f"| `{_md_cell(inc['dest'])}` | Additional bundled provenance ({inc['kind']}, {len(inc.get('files') or [])} files) | Humans & AI |\n"
+        for inc in (extra_includes_manifest or [])
     )
 
     study_rows: list[str] = []
@@ -470,6 +564,7 @@ def _render_ai_readme(
         "| `synthesis/EVIDENCE_PACKETS_INDEX.md` & `synthesis/evidence_packets/*.md` | Per-claim 4-Axis Evidence Packets with separated human vs. AI critique trails | Humans & AI |\n"
         "| `synthesis/ledger/` | Portable YAML source of truth (`facts.yaml`, `studies.yaml`, `claims.yaml`, `critiques.yaml`, `notes.yaml`) | AI agents |\n"
         "| `synthesis/audits/` | Deterministic `studies_audit.json` and supplemental review/iteration digests | Humans & AI |\n"
+        f"{extra_inc_rows}"
         "| `studies/<study_id>/` | Per-study outputs, pure model source (`model/`), audit JSONs, and safe non-sealed training data (`data_collected/` / `data/`) | Humans & AI |\n\n"
         "---\n\n"
         "## 2. Epistemic Governance & Quarantine Rules\n\n"
@@ -499,6 +594,8 @@ def build_inspectable_bundle(
     packet_dir: Path | str | None = None,
     studies_audit_path: Path | str | None = None,
     extra_audit_files: Sequence[Path | str] | None = None,
+    extra_includes: dict[str, Path | str] | Sequence[Path | str] | None = None,
+    exclude_patterns: Sequence[str] | None = None,
     brief_stem: str | None = None,
     bundle_title: str = "Scientific Synthesis & Runnable Study Archive",
     version_label: str = "v1",
@@ -517,6 +614,8 @@ def build_inspectable_bundle(
     dst_root = dst_raw.resolve()
     pkt_root = Path(packet_dir).resolve() if packet_dir is not None else None
     pending_list = [str(x).strip() for x in (pending_studies or []) if str(x).strip()]
+    norm_exclude_patterns = [str(p).strip() for p in (exclude_patterns or []) if str(p).strip()]
+    parsed_includes = _parse_extra_includes(extra_includes)
     max_bytes = int(max_data_file_mb * 1024 * 1024)
 
     if brief_stem is not None:
@@ -524,7 +623,19 @@ def build_inspectable_bundle(
 
     if dst_root == dst_root.parent:
         raise ValueError(f"Refusing to use filesystem root as bundle out_dir: {dst_root}")
-    for protected_label, protected_path in (("ledger_dir", led_root), ("packet_dir", pkt_root)):
+    protected_roots: list[tuple[str, Path | None]] = [("ledger_dir", led_root), ("packet_dir", pkt_root)]
+    resolved_includes: list[tuple[str | None, Path]] = []
+    for inc_dest, inc_src in parsed_includes:
+        if inc_src.is_symlink():
+            raise ValueError(f"Refusing to include symlink extra_includes path: {inc_src}")
+        if not inc_src.exists():
+            raise FileNotFoundError(f"extra_includes path does not exist: {inc_src}")
+        inc_resolved = inc_src.resolve()
+        if inc_resolved.is_dir():
+            protected_roots.append((f"extra_includes({inc_src})", inc_resolved))
+        resolved_includes.append((inc_dest, inc_resolved))
+
+    for protected_label, protected_path in protected_roots:
         if protected_path is None:
             continue
         if (
@@ -565,7 +676,7 @@ def build_inspectable_bundle(
                 if isinstance(rec, dict):
                     audit_by_id[str(sid)] = dict(rec)
     elif studies_list:
-        for st in studies_list:
+        for reg_idx, st in enumerate(studies_list, start=1):
             sid_a = str(st["study_id"]).strip()
             raw_p_s = str(st.get("path") or "").strip()
             if not raw_p_s:
@@ -577,6 +688,11 @@ def build_inspectable_bundle(
             res_a = audit_study_dir(sp_cand.resolve(), study_id=sid_a)
             res_a["wave"] = st.get("wave")
             res_a["status"] = st.get("status", "active")
+            res_a["registry_index"] = reg_idx
+            for meta_k in ("cite_key", "short_id", "display_id", "citation_key", "ref_id", "study_code", "aliases", "index", "readmission"):
+                if st.get(meta_k) is not None:
+                    res_a[meta_k] = st.get(meta_k)
+            res_a["quarantined"] = is_study_quarantined(res_a, st)
             audit_by_id[sid_a] = res_a
 
     review_provenance = summarize_review_provenance(ledger)
@@ -611,6 +727,7 @@ def build_inspectable_bundle(
                         confine_root=pkt_root,
                         sanitize_replacements=sanitize_pairs,
                         excluded_counter=excluded_by_reason,
+                        exclude_patterns=norm_exclude_patterns,
                     )
                     if copied and ext == ".md":
                         brief_md_text = (syn_dir / src.name).read_text(encoding="utf-8")
@@ -624,6 +741,7 @@ def build_inspectable_bundle(
                     confine_root=pkt_root,
                     sanitize_replacements=sanitize_pairs,
                     excluded_counter=excluded_by_reason,
+                    exclude_patterns=norm_exclude_patterns,
                 )
         for sub in ("evidence_packets", "figures"):
             sdir = pkt_root / sub
@@ -640,22 +758,46 @@ def build_inspectable_bundle(
                             confine_root=pkt_root,
                             sanitize_replacements=sanitize_pairs,
                             excluded_counter=excluded_by_reason,
+                            exclude_patterns=norm_exclude_patterns,
                         )
 
-    # 2. Copy portable ledger YAMLs
+    # 2. Copy all portable ledger YAMLs (plus optional lit_audit_log.json and custom_charts/ scripts)
     led_out = syn_dir / "ledger"
     led_out.mkdir(parents=True, exist_ok=True)
-    for yname in ("facts.yaml", "claims.yaml", "critiques.yaml", "notes.yaml", "narrative.yaml", "chart_specs.yaml"):
-        src = led_root / yname
+    for src in sorted(led_root.iterdir()):
+        if src.name == "studies.yaml":
+            continue
         if src.is_symlink() or src.is_file():
-            _copy_if_safe(
-                src,
-                led_out / yname,
-                rel_to=led_root,
-                confine_root=led_root,
-                sanitize_replacements=sanitize_pairs,
-                excluded_counter=excluded_by_reason,
-            )
+            if src.suffix.lower() in (".yaml", ".yml") or src.name == "lit_audit_log.json":
+                _copy_if_safe(
+                    src,
+                    led_out / src.name,
+                    rel_to=led_root,
+                    confine_root=led_root,
+                    max_bytes=max_bytes,
+                    sanitize_replacements=sanitize_pairs,
+                    excluded_counter=excluded_by_reason,
+                    exclude_patterns=norm_exclude_patterns,
+                )
+
+    custom_charts_src = led_root / "custom_charts"
+    if custom_charts_src.is_symlink():
+        excluded_by_reason["symlink_or_escape"] += 1
+    elif custom_charts_src.is_dir():
+        custom_charts_dst = led_out / "custom_charts"
+        for fp in sorted(custom_charts_src.rglob("*")):
+            if fp.is_symlink() or fp.is_file():
+                rel_fp = fp.relative_to(custom_charts_src)
+                _copy_if_safe(
+                    fp,
+                    custom_charts_dst / rel_fp,
+                    rel_to=led_root,
+                    confine_root=led_root,
+                    max_bytes=max_bytes,
+                    sanitize_replacements=sanitize_pairs,
+                    excluded_counter=excluded_by_reason,
+                    exclude_patterns=norm_exclude_patterns,
+                )
 
     rewritten_studies = []
     for st in studies_list:
@@ -697,6 +839,7 @@ def build_inspectable_bundle(
                 confine_root=ep.parent,
                 sanitize_replacements=sanitize_pairs,
                 excluded_counter=excluded_by_reason,
+                exclude_patterns=norm_exclude_patterns,
             )
 
     # 4. Copy each study's outputs, model source, audit JSONs, and safe non-sealed training data
@@ -752,6 +895,7 @@ def build_inspectable_bundle(
                         max_bytes=max_bytes,
                         sanitize_replacements=study_sanitize,
                         excluded_counter=excluded_by_reason,
+                        exclude_patterns=norm_exclude_patterns,
                     ):
                         copied_files[fname] = f"studies/{sid}/{fname}"
                     break
@@ -777,6 +921,7 @@ def build_inspectable_bundle(
                         max_bytes=max_bytes,
                         sanitize_replacements=study_sanitize,
                         excluded_counter=excluded_by_reason,
+                        exclude_patterns=norm_exclude_patterns,
                     ):
                         output_file_list.append(fp.name)
             pb_md = out_dst / "publication_brief.md"
@@ -794,6 +939,7 @@ def build_inspectable_bundle(
                 ("scenarios_csv", "scenarios.csv"),
                 ("calibration_json", "calibration.json"),
                 ("answer_json", "answer.json"),
+                ("claim_review_json", "claim_review.json"),
             ):
                 if (out_dst / fn).is_file():
                     copied_files[key] = f"studies/{sid}/output/{fn}"
@@ -817,6 +963,7 @@ def build_inspectable_bundle(
                         max_bytes=max_bytes,
                         sanitize_replacements=study_sanitize,
                         excluded_counter=excluded_by_reason,
+                        exclude_patterns=norm_exclude_patterns,
                     ):
                         model_file_list.append(rel_fp.as_posix())
 
@@ -853,6 +1000,7 @@ def build_inspectable_bundle(
                         max_bytes=max_bytes,
                         sanitize_replacements=study_sanitize,
                         excluded_counter=excluded_by_reason,
+                        exclude_patterns=norm_exclude_patterns,
                     ):
                         data_files_list.append(f"{data_dir_name}/{rel_fp.as_posix()}")
                         dir_copied += 1
@@ -868,9 +1016,11 @@ def build_inspectable_bundle(
                 "status": st.get("status", "active"),
                 "verify_ok": aud.get("verify_ok"),
                 "study_admission": aud.get("study_admission"),
-                "quarantined": is_study_quarantined(aud),
+                "quarantined": is_study_quarantined(aud, st),
                 "holdout_looks": aud.get("holdout_looks"),
                 "open_pivotal_count": aud.get("open_pivotal_count"),
+                "run_open_findings_count": aud.get("run_open_findings_count"),
+                "run_open_high_findings_count": aud.get("run_open_high_findings_count"),
                 "tier_counts": aud.get("tier_counts"),
                 "parameter_health": aud.get("parameter_health"),
                 "reproduce_script": reproduce_script,
@@ -881,6 +1031,70 @@ def build_inspectable_bundle(
                 "model_files": model_file_list,
             }
         )
+
+    # 4b. Copy optional extra provenance directories/files (commissions, custom scripts, lit-audit outputs, etc.)
+    extra_includes_manifest: list[dict[str, Any]] = []
+    for inc_dest_raw, inc_src in resolved_includes:
+        if inc_src.is_file():
+            if inc_dest_raw is None:
+                dest_rel = PurePosixPath("provenance") / inc_src.name
+            else:
+                dest_p = _safe_relative_bundle_dest(inc_dest_raw)
+                if inc_dest_raw.endswith("/") or (not dest_p.suffix and inc_src.suffix):
+                    dest_rel = dest_p / inc_src.name
+                else:
+                    dest_rel = dest_p
+            dst_file = dst_root / Path(*dest_rel.parts)
+            inc_sanitize = sanitize_pairs + [(str(inc_src.parent), str(dest_rel.parent))]
+            copied_list: list[str] = []
+            if _copy_if_safe(
+                inc_src,
+                dst_file,
+                rel_to=inc_src.parent,
+                confine_root=inc_src.parent,
+                max_bytes=max_bytes,
+                sanitize_replacements=inc_sanitize,
+                excluded_counter=excluded_by_reason,
+                exclude_patterns=norm_exclude_patterns,
+            ):
+                copied_list.append(dest_rel.as_posix())
+            extra_includes_manifest.append(
+                {
+                    "dest": dest_rel.as_posix(),
+                    "kind": "file",
+                    "files": copied_list,
+                }
+            )
+        elif inc_src.is_dir():
+            dest_rel_dir = (
+                _safe_relative_bundle_dest(inc_dest_raw)
+                if inc_dest_raw is not None
+                else PurePosixPath("provenance") / inc_src.name
+            )
+            dst_inc_dir = dst_root / Path(*dest_rel_dir.parts)
+            inc_sanitize = sanitize_pairs + [(str(inc_src), dest_rel_dir.as_posix())]
+            copied_list = []
+            for fp in sorted(inc_src.rglob("*")):
+                if fp.is_symlink() or fp.is_file():
+                    rel_fp = fp.relative_to(inc_src)
+                    if _copy_if_safe(
+                        fp,
+                        dst_inc_dir / rel_fp,
+                        rel_to=inc_src,
+                        confine_root=inc_src,
+                        max_bytes=max_bytes,
+                        sanitize_replacements=inc_sanitize,
+                        excluded_counter=excluded_by_reason,
+                        exclude_patterns=norm_exclude_patterns,
+                    ):
+                        copied_list.append((dest_rel_dir / PurePosixPath(rel_fp.as_posix())).as_posix())
+            extra_includes_manifest.append(
+                {
+                    "dest": dest_rel_dir.as_posix(),
+                    "kind": "dir",
+                    "files": copied_list,
+                }
+            )
 
     quarantine_warnings = audit_quarantine_compliance(ledger, audit_by_id, brief_md=brief_md_text)
     total_excluded = sum(excluded_by_reason.values())
@@ -905,6 +1119,7 @@ def build_inspectable_bundle(
             data_files_copied=total_data_files_copied,
             excluded_count=total_excluded,
             max_data_file_mb=max_data_file_mb,
+            extra_includes_manifest=extra_includes_manifest,
         ),
         encoding="utf-8",
     )
@@ -924,6 +1139,7 @@ def build_inspectable_bundle(
             "data_files_copied": total_data_files_copied,
             "excluded_count": total_excluded,
             "excluded_by_reason": dict(excluded_by_reason),
+            "exclude_patterns": norm_exclude_patterns,
         },
         "synthesis": {
             "brief_md": f"synthesis/{detected_brief_stem}.md" if detected_brief_stem else None,
@@ -941,6 +1157,7 @@ def build_inspectable_bundle(
             "audits_dir": "synthesis/audits",
             "figures_dir": "synthesis/figures" if (syn_dir / "figures").is_dir() else None,
         },
+        "extra_includes": extra_includes_manifest,
         "pending_studies": pending_list,
         "study_count": len(studies_manifest),
         "studies": studies_manifest,
@@ -989,6 +1206,7 @@ def build_inspectable_bundle(
         "excluded_by_reason": dict(excluded_by_reason),
         "review_provenance": review_provenance,
         "quarantine_warnings": quarantine_warnings,
+        "extra_includes": extra_includes_manifest,
         "hygiene_ok": True,
         "bundle_sha256": manifest_integrity["bundle_sha256"],
     }
@@ -1147,3 +1365,7 @@ def verify_bundle_manifest(bundle_dir: Path | str) -> dict[str, Any]:
         "bundle_sha256_ok": bundle_sha256_ok,
         "errors": errors,
     }
+
+
+build_bundle = build_inspectable_bundle
+verify_bundle = verify_bundle_manifest

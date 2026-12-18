@@ -1,19 +1,33 @@
 """Synthesis Exoskeleton — minimal, domain-agnostic core."""
 
+__version__ = "1.5.0"
+
 from exoskeleton.audit import (
+    audit_brief_quarantine_compliance,
     audit_document_structure,
     audit_quarantine_compliance,
+    audit_scorecard_claim_review_consistency,
     audit_studies_registry,
     audit_study,
     audit_study_dir,
+    build_study_alias_map,
     check_markdown_quarantine_leaks,
     check_numeric_invariance,
     extract_parameter_health,
+    get_effective_study_status,
+    get_study_readmission,
     is_claim_quarantined,
     is_study_quarantined,
     parse_single_markdown_image,
+    verify_brief_claim_labels,
 )
-from exoskeleton.bundle import audit_bundle_hygiene, build_inspectable_bundle, verify_bundle_manifest
+from exoskeleton.bundle import (
+    audit_bundle_hygiene,
+    build_bundle,
+    build_inspectable_bundle,
+    verify_bundle,
+    verify_bundle_manifest,
+)
 from exoskeleton.charts import (
     generate_standard_charts,
     plot_interval_comparison,
@@ -50,6 +64,7 @@ from exoskeleton.ledger import (
 from exoskeleton.lit_audit import (
     LIT_AUDIT_FAILURE_CLASSES,
     VALID_LIT_AUDIT_STATUSES,
+    audit_lit_audit_compliance,
     check_lit_audit_log,
     format_lit_audit_prompts_markdown,
     init_lit_audit_log,
@@ -100,6 +115,7 @@ from exoskeleton.review import (
 )
 
 __all__ = [
+    "__version__",
     "CriticResult",
     "CriticSpec",
     "EvalCase",
@@ -118,13 +134,17 @@ __all__ = [
     "VALID_ANSWER_STATUSES",
     "VALID_LIT_AUDIT_STATUSES",
     "apply_patch_plan_to_ledger",
+    "audit_brief_quarantine_compliance",
     "audit_bundle_hygiene",
     "audit_document_structure",
+    "audit_lit_audit_compliance",
     "audit_quarantine_compliance",
+    "audit_scorecard_claim_review_consistency",
     "audit_studies_registry",
     "audit_study",
     "audit_study_dir",
     "blind_review_panel",
+    "build_bundle",
     "build_concerns_matrix",
     "build_critic_prompt",
     "build_inspectable_bundle",
@@ -134,6 +154,7 @@ __all__ = [
     "build_plan_cli_command",
     "build_primed_review_prompt",
     "build_release_zip",
+    "build_study_alias_map",
     "check_lit_audit_log",
     "check_markdown_quarantine_leaks",
     "check_numeric_invariance",
@@ -159,6 +180,8 @@ __all__ = [
     "format_roadmap_markdown",
     "generate_standard_charts",
     "get_builtin_eval_cases",
+    "get_effective_study_status",
+    "get_study_readmission",
     "init_lit_audit_log",
     "is_claim_quarantined",
     "is_study_quarantined",
@@ -189,6 +212,8 @@ __all__ = [
     "validate_ledger",
     "validate_next_steps",
     "validate_questions",
+    "verify_brief_claim_labels",
+    "verify_bundle",
     "verify_bundle_manifest",
     "verify_markdown_references",
 ]

@@ -1210,6 +1210,9 @@ def _build_log_payload_from_plan(plan: dict[str, Any], *, plan_source: str) -> d
                 "backend": None,
                 "status": "open",
                 "resolution_note": "",
+                "ledger_targets": [],
+                "prose_only": False,
+                "evidence_quote": "",
                 "citations": [],
             }
         )
@@ -1243,6 +1246,9 @@ def _write_lit_audit_log_payload(
             "#   status: validated | patched | deferred_with_rationale | open\n"
             "#   date: YYYY-MM-DD  |  backend: edison | pubmed | semantic_scholar | manual_web\n"
             "#   resolution_note: concise finding, patch summary, or deferral rationale\n"
+            "#   ledger_targets: [C01, F01, Q01]  # required on 'patched' unless prose_only: true\n"
+            "#   prose_only: false                # set true (+ rationale) if patch changed prose only\n"
+            "#   evidence_quote: optional verbatim primary-source quote supporting the resolution\n"
         )
         body = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True, width=100)
         _atomic_write_text(dst, header + body)
@@ -1296,13 +1302,24 @@ def check_lit_audit_log(
     max_age_days: int = 90,
     require_all_resolved: bool = True,
     today: _dt.date | None = None,
+    ledger: dict[str, dict[str, dict[str, Any]]] | None = None,
+    ledger_dir: Path | str | None = None,
+    questions_yaml: Path | str | None = None,
 ) -> dict[str, Any]:
     """Validate a structured ``lit_audit_log.yaml`` (or ``.json``) before freeze/publish.
 
     Each entry records ``id``, ``query``, ``date``, ``backend``, ``status``
     (``validated`` | ``patched`` | ``deferred_with_rationale`` | ``open``), and
-    ``resolution_note``. Returns ``{ok, log_path, max_age_days, require_all_resolved,
-    errors, warnings, counts}``.
+    ``resolution_note``, plus optional ``ledger_targets``, ``prose_only`` /
+    ``prose_only_rationale``, and ``evidence_quote``.
+
+    For ``status == "patched"`` entries, checks that either non-empty ``ledger_targets``
+    (updated claim/fact/question IDs) are recorded or ``prose_only: true`` is explicitly set
+    with a rationale (emitting a warning otherwise). When ``ledger``, ``ledger_dir``, or
+    ``questions_yaml`` is supplied, validates that every ID in ``ledger_targets`` exists in
+    the loaded ledger/questions registry.
+
+    Returns ``{ok, log_path, max_age_days, require_all_resolved, errors, warnings, counts}``.
     """
     if isinstance(max_age_days, bool) or not isinstance(max_age_days, int) or max_age_days < 0:
         raise ValueError(f"max_age_days must be an integer >= 0 (got {max_age_days!r})")
@@ -1310,6 +1327,33 @@ def check_lit_audit_log(
     path = Path(log_path)
     if not path.is_file():
         raise FileNotFoundError(f"Literature audit log does not exist: {path}")
+
+    resolved_ledger = ledger
+    resolved_q_path: Path | None = Path(questions_yaml) if questions_yaml is not None else None
+    if resolved_ledger is None and ledger_dir is not None:
+        ldir = Path(ledger_dir)
+        if not ldir.is_dir():
+            raise FileNotFoundError(f"Ledger directory does not exist: {ldir}")
+        if any((ldir / fn).is_file() for fn in _LEDGER_FILENAMES):
+            resolved_ledger = load_ledger(ldir)
+        if resolved_q_path is None and (ldir / "questions.yaml").is_file():
+            resolved_q_path = ldir / "questions.yaml"
+
+    known_ledger_ids: set[str] | None = None
+    if resolved_ledger is not None or resolved_q_path is not None:
+        known_ledger_ids = set()
+        if isinstance(resolved_ledger, dict):
+            for section in ("facts", "studies", "claims", "critiques", "notes"):
+                sec_map = resolved_ledger.get(section)
+                if isinstance(sec_map, dict):
+                    known_ledger_ids.update(str(k).strip() for k in sec_map if str(k).strip())
+        if resolved_q_path is not None:
+            if not resolved_q_path.is_file():
+                raise FileNotFoundError(f"questions_yaml does not exist: {resolved_q_path}")
+            q_doc = load_questions(resolved_q_path)
+            q_map = q_doc.get("questions") if isinstance(q_doc, dict) else {}
+            if isinstance(q_map, dict):
+                known_ledger_ids.update(str(k).strip() for k in q_map if str(k).strip())
 
     raw = _load_structured_file(path)
     errors: list[str] = []
@@ -1342,6 +1386,10 @@ def check_lit_audit_log(
         "invalid_status": 0,
         "stale": 0,
         "resolved": 0,
+        "patched_with_ledger_targets": 0,
+        "patched_prose_only": 0,
+        "patched_missing_ledger_targets": 0,
+        "with_evidence_quote": 0,
     }
 
     if not entries:
@@ -1367,6 +1415,40 @@ def check_lit_audit_log(
         raw_query = entry.get("query")
         if raw_query is None or isinstance(raw_query, bool) or not str(raw_query).strip():
             errors.append(f"Entry {eid}: missing non-empty 'query'.")
+
+        # Optional evidence_quote field (string or list of strings)
+        raw_quote = entry.get("evidence_quote")
+        if raw_quote is not None:
+            if isinstance(raw_quote, str):
+                if raw_quote.strip():
+                    counts["with_evidence_quote"] += 1
+            elif isinstance(raw_quote, list) and all(isinstance(q, str) for q in raw_quote):
+                if any(q.strip() for q in raw_quote):
+                    counts["with_evidence_quote"] += 1
+            else:
+                errors.append(f"Entry {eid}: 'evidence_quote' must be a string or list of strings.")
+
+        # Optional ledger_targets field + validation against loaded ledger
+        raw_targets = entry.get("ledger_targets")
+        ledger_targets: list[str] = []
+        if raw_targets is not None:
+            if isinstance(raw_targets, bool) or not isinstance(raw_targets, (list, tuple, str)):
+                errors.append(f"Entry {eid}: 'ledger_targets' must be a list of ledger IDs.")
+            else:
+                ledger_targets = _as_str_list(raw_targets)
+                if known_ledger_ids is not None and ledger_targets:
+                    unknown_targets = [t for t in ledger_targets if t not in known_ledger_ids]
+                    if unknown_targets:
+                        errors.append(
+                            f"Entry {eid}: 'ledger_targets' references unknown ledger ID(s): {unknown_targets}."
+                        )
+
+        raw_prose_only = entry.get("prose_only")
+        if raw_prose_only is not None and not isinstance(raw_prose_only, bool):
+            errors.append(f"Entry {eid}: 'prose_only' must be a boolean (true/false).")
+            prose_only = False
+        else:
+            prose_only = bool(raw_prose_only)
 
         raw_status = entry.get("status")
         if raw_status is None or isinstance(raw_status, bool) or not str(raw_status).strip():
@@ -1419,6 +1501,25 @@ def check_lit_audit_log(
                     f"Entry {eid}: status={status!r} requires a non-empty 'resolution_note'."
                 )
 
+        if status == "patched":
+            if ledger_targets:
+                counts["patched_with_ledger_targets"] += 1
+            elif prose_only:
+                counts["patched_prose_only"] += 1
+                if "prose_only_rationale" in entry:
+                    raw_pr = entry.get("prose_only_rationale")
+                    if not isinstance(raw_pr, str) or not raw_pr.strip():
+                        errors.append(
+                            f"Entry {eid}: 'prose_only: true' with 'prose_only_rationale' requires a non-empty rationale string."
+                        )
+            else:
+                counts["patched_missing_ledger_targets"] += 1
+                warnings.append(
+                    f"Entry {eid}: status='patched' has no 'ledger_targets' (claims/facts/questions IDs "
+                    f"updated) and is not marked 'prose_only: true' with rationale; verify literature "
+                    f"findings were propagated into the YAML ledger rather than prose only."
+                )
+
         if status in ("validated", "patched"):
             if not backend_str:
                 errors.append(
@@ -1461,6 +1562,9 @@ def check_lit_audit_log(
         "warnings": warnings,
         "counts": counts,
     }
+
+
+audit_lit_audit_compliance = check_lit_audit_log
 
 
 def _resolve_edison_job_name(job_type: str, job_names_cls: Any) -> tuple[str, Any]:

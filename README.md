@@ -1,6 +1,6 @@
 # Synthesis Exoskeleton
 
-A minimal, domain-agnostic Python toolkit (`v1.4.0`) for **living scientific evidence synthesis, read-only multi-LLM forensic verification, question-anchored argument outlining, epistemic triage of *in silico* vs. real-world experiments, and executive readout publishing** — built to pair cleanly above [`modeling-agentic`](https://github.com/guillaumechabotcouture/modeling-agentic) or any multi-study computational/empirical workflow.
+A minimal, domain-agnostic Python toolkit (`v1.5.0`) for **living scientific evidence synthesis, read-only multi-LLM forensic verification, question-anchored argument outlining, epistemic triage of *in silico* vs. real-world experiments, and executive readout publishing** — built to pair cleanly above [`modeling-agentic`](https://github.com/guillaumechabotcouture/modeling-agentic) or any multi-study computational/empirical workflow.
 
 > **No-data repository:** This repository stores **reusable code, generic documentation, and purely synthetic tests only**. Project data, ledgers, raw studies, papers, RAG indices, and generated reports live strictly outside this repo (and are blocked by `.gitignore`).
 
@@ -12,15 +12,15 @@ Frontier LLMs are strong scientific reasoners, yet chaining AI summaries across 
 
 `synthesis-exoskeleton` applies a **"Simplest Is Best"** design: let frontier models reason, investigate, chart, and write freely while enforcing **four timeless deterministic invariants**:
 
-1. **Versioned YAML Ledger (`ledger.py`):** Minimal required fields (`facts.yaml`, `studies.yaml`, `claims.yaml`, `critiques.yaml`, `notes.yaml`) with referential integrity, finite CI ordering, and a hard block preventing `high_confidence` claims from resting on unresolved `pivotal` critiques.
-2. **Deterministic Audit, Reference & Retraction Linter, Frozen Manifests & Incremental RAG (`audit.py`, `refs.py`, `bundle.py`, `rag.py`):** Programmatically audits raw study outputs (`scenarios.csv` NaN/Inf/CrI checks, holdout seals, governance metrics, `parameter_health`, `check_numeric_invariance`, explicit `skipped_checks` reporting so missing files or offline checks never silently pass), deterministically verifies numbered Markdown references/DOIs/PMIDs and optional Retraction Watch notices (`exo verify-refs --check-retractions`), freezes SHA-256 digests in snapshots and `MANIFEST.json` (`exo verify-bundle`), and maintains a ligature-normalized SQLite FTS5 + optional SHA-256 cached dense RRF RAG index over local full-text corpora.
+1. **Versioned YAML Ledger (`ledger.py`):** Minimal required fields (`facts.yaml`, `studies.yaml`, `claims.yaml`, `critiques.yaml`, `notes.yaml`) with referential integrity, finite CI ordering, optional study-level `readmission` schema validation, and a hard block preventing `high_confidence` claims from resting on unresolved `pivotal` critiques — including active pivotal study critiques on `supported_by_studies` (attaching `supported_by_facts` alone never silently waives study critiques; an explicit non-empty `independent_of_study_critiques` rationale backed by non-model primary facts and carrying no magnitudes from that study is required).
+2. **Deterministic Audit, Quarantine Governance, Reference & Retraction Linter, Frozen Manifests & Incremental RAG (`audit.py`, `refs.py`, `bundle.py`, `rag.py`):** Programmatically audits raw study outputs (`scenarios.csv` NaN/Inf/CrI checks, holdout seals, governance metrics, per-run `output/claim_review.json` admission/tiers/open-objection counts, per-study `holdout_baseline_benchmarks` from `v3_verify_report.json`, `parameter_health`, `check_numeric_invariance`, explicit `skipped_checks` reporting so missing files or offline checks never silently pass), enforces full study-alias quarantine scanning (`[S#]`, `cite_key`, `short_id`, `display_id`, and brief-parsed Study Registry tables) with strict `quarantine_separated` + `quarantine_separation_note` verification and auditable study-level `readmission` (`directional_only` | `admitted`), verifies Quarantine/Excluded Studies appendix coverage (`verify_brief_claim_labels`), deterministically verifies numbered Markdown references/DOIs/PMIDs and optional Retraction Watch notices (`exo verify-refs --check-retractions`), freezes SHA-256 digests in snapshots and `MANIFEST.json` (`exo verify-bundle`), and maintains a ligature-normalized SQLite FTS5 + optional SHA-256 cached dense RRF RAG index over local full-text corpora.
 3. **Empirically Validated Multi-LLM Verification, Eval Harness & Epistemic Planning (`iterate.py`, `review.py`, `evals.py`, `plan.py`):**
-   - **`exoskeleton iterate` (Hybrid C+D):** Cross-provider closed-context Triage → Parallel Read-Only Micro-Investigators + Wild-Card Code Bug Hunter → Structured Claim-Level YAML Patching with deterministic receipt-drop checks → Fresh Read-Only Anti-Failure-Funnel Gatekeeper.
+   - **`exoskeleton iterate` (Hybrid C+D):** Cross-provider closed-context Triage → Parallel Read-Only Micro-Investigators + Wild-Card Code Bug Hunter → Structured Claim-Level YAML Patching with deterministic receipt-drop checks → Fresh Read-Only Anti-Failure-Funnel Gatekeeper (**fail-closed**: missing or invalid gatekeeper verdicts are automatically rejected and counted in `missing_verdict_rejected`).
    - **`exoskeleton review` (`exo review`):** Independent fresh-context critics (`logic_auditor`, `quantitative_auditor`, `evidence_skeptic`, `contrarian`, live-web `literature_scout`), NATO-blinded meta-review prompts + deterministic `Cross-Reviewer Concerns Matrix`, plus a **2-phase primed review workflow** — 4 orthogonal truth-surface lenses (`physics_say_do`, `cross_study_logic`, `executive_quarantine`, and live-web `claim_skeptic`, runnable together via `--orthogonal-suite`) followed by a post-freeze **`editorial_polish`** copy-edit & rendered-page pass — ratcheting findings into `critiques.yaml` and open questions into `notes.yaml`.
-   - **External Adversarial Literature & Precedent Recall Gate (`lit_audit.py`, `exo lit-audit`):** Internal code, ledger, and local-RAG auditors verify consistency only against what is already in the workspace; they systematically miss 5 external failure classes — **`precedent_novelty`** (`"first"`, `"zero"`, `"no published"`, `"none"`, `"untested"`), **`recent_readout_staleness`** (older benchmarks or pending readouts superseded in the latest 2 years), **`empirical_inversion`** (real-world field/cohort data flipping modeled thresholds or policy directives), **`primary_source_fidelity`** (denominator, baseline-vs.-acquired, incremental-vs.-absolute, or comparator drift), and **`field_agenda_obsolescence`** (recommended follow-up pilots already answered externally). `exo lit-audit plan` deterministically compiles `lit_audit_plan.json`, `lit_audit_prompts.md`, and an editable `lit_audit_log.yaml`; `exo lit-audit run --backend edison` optionally runs queries with per-query disk caching via a lazy `edison_client` import; and `exo lit-audit check` (plus optional `exo publish --lit-audit-log ... --strict-lit-audit`) enforces resolution, rationale, and freshness before release freeze.
-   - **Injected-Bug + Clean-Control Eval Harness (`evals.py`):** 10 purely synthetic, domain-agnostic mini-bundles (7 defect cases + 2 embedded unscripted defects + 3 clean controls) for A/B testing prompt/lens changes on Recall, Clean-Control FPR, and Unscripted Catch Rate.
+   - **External Adversarial Literature & Precedent Recall Gate (`lit_audit.py`, `exo lit-audit`):** Internal code, ledger, and local-RAG auditors verify consistency only against what is already in the workspace; they systematically miss 5 external failure classes — **`precedent_novelty`** (`"first"`, `"zero"`, `"no published"`, `"none"`, `"untested"`), **`recent_readout_staleness`** (older benchmarks or pending readouts superseded in the latest 2 years), **`empirical_inversion`** (real-world field/cohort data flipping modeled thresholds or policy directives), **`primary_source_fidelity`** (denominator, baseline-vs.-acquired, incremental-vs.-absolute, or comparator drift), and **`field_agenda_obsolescence`** (recommended follow-up pilots already answered externally). `exo lit-audit plan` deterministically compiles `lit_audit_plan.json`, `lit_audit_prompts.md`, and an editable `lit_audit_log.yaml`; `exo lit-audit run --backend edison` optionally runs queries with per-query disk caching via a lazy `edison_client` import; and `exo lit-audit check` (plus optional `exo publish --lit-audit-log ... --strict-lit-audit`) enforces resolution, rationale, freshness, optional `evidence_quote`, and ledger propagation (`ledger_targets` verified against the loaded ledger or explicit `prose_only: true`) before release freeze.
+   - **Injected-Bug + Clean-Control Eval Harness (`evals.py`):** 10 purely synthetic, domain-agnostic mini-bundles (7 defect cases + 2 embedded unscripted defects + 3 clean controls) with a **negation-aware scorer** (rejecting non-defect severities and sentence-level defect denials/exonerations) for A/B testing prompt/lens changes on Recall, Clean-Control FPR, and Unscripted Catch Rate.
    - **`exoskeleton plan`:** 3-stage **Epistemic Planner → Live Public-Data Resolver → Cross-Family Skeptic** that converts modeling diagnostics (holdout failures, `parameter_health` anomalies, human critiques, structural sign-flips, EVPI, code bugs) into a triaged Research Action Roadmap separating **Existing Public-Data Lookups** (resolved live), **Modelable *In Silico* Experiments**, and **Non-Modelable Real-World Measurements** (`next_steps.yaml` + `RESEARCH_ROADMAP.md`).
-4. **Publishing, IR-Compiled Appendices, Runnable Bundles & Snapshot Diffs (`charts.py`, `publish.py`, `bundle.py`, `diff.py`):** Renders 300-DPI standard + bespoke LLM-authored figures, expands optional IR comment blocks (`<!-- EXO:BEGIN studies_table|claims_table|critiques_summary -->`) inside free-form Markdown briefs (`--brief-md`), packages standalone 4-Axis Evidence Packets + styled Word `.docx` + verified `.zip` bundles, builds hygiene-audited runnable AI-inspectable archives (`exo bundle` with `MANIFEST.json`, `AI_README.md`, `REPRODUCE.md`, and safe non-sealed study data), and emits concise snapshot diffs.
+4. **Publishing, Per-Study Scorecard Charts, IR-Compiled Appendices, Byte-Exact Runnable Bundles & Snapshot Diffs (`charts.py`, `publish.py`, `bundle.py`, `diff.py`):** Renders 300-DPI standard + bespoke LLM-authored figures (with per-study host baseline grading in `plot_study_scorecard`), expands optional IR comment blocks (`<!-- EXO:BEGIN studies_table|claims_table|critiques_summary -->`) inside free-form Markdown briefs (`--brief-md`), surfaces per-run `claim_review.json` objection counts and scorecard disagreement warnings, packages standalone 4-Axis Evidence Packets + styled Word `.docx` + verified `.zip` bundles, builds hygiene-audited runnable AI-inspectable archives (`exo bundle` preserving byte-exact SHA-256 checksums on unmodified text files, copying the complete ledger + `custom_charts/`, and supporting repeatable `--include-path` and `--exclude-glob`), and emits concise snapshot diffs.
 
 ```mermaid
 flowchart LR
@@ -103,10 +103,13 @@ exoskeleton publish /path/to/ledger /path/to/releases/v2 \
   --docx \
   --zip-out /path/to/releases/Release_Packet_v2.zip
 
-# 7. Package a runnable, hygiene-audited AI/colleague-inspectable bundle (+ optional ZIP)
+# 7. Package a runnable, hygiene-audited AI/colleague-inspectable bundle (+ optional ZIP, extra provenance & glob excludes)
 exo bundle /path/to/ledger /path/to/releases/Inspectable_Bundle_v2 \
   --packet-dir /path/to/releases/v2 \
   --studies-audit /path/to/derived/studies_audit.json \
+  --include-path provenance/commissions=/path/to/commissions \
+  --include-path provenance/lit_audit=/path/to/derived/lit_audit \
+  --exclude-glob "*unsealed*" \
   --version-label v2
 
 # Emit all 4 Phase-1 orthogonal review lens prompts (and Phase-2 editorial_polish)
@@ -131,6 +134,26 @@ exo verify-refs /path/to/freeform_brief.md --cache /path/to/derived/refs_cache.j
 exoskeleton validate /path/to/ledger --studies-audit /path/to/derived/studies_audit.json --snapshot-out /path/to/snapshots/v2.json
 exoskeleton diff /path/to/snapshots/v1.json /path/to/snapshots/v2.json
 ```
+
+---
+
+## Quarantine Separation & Study-Level Readmission Governance
+
+`audit_quarantine_compliance()` enforces fail-closed policy quarantine across both the YAML ledger and compiled Markdown briefs (resolving full study aliases including `cite_key`, `short_id`, `display_id`, `[S#]`/`S#` positional tokens, and brief-parsed Study Registry tables):
+
+- **`quarantine_separated: true` (on `claims.yaml`):** Never acts as a silent skip. It is honored **only** when:
+  1. The claim has at least one non-quarantined supporting study (`high_confidence` and `directional_conditional` claims backed solely by quarantined studies cannot be exempted without study readmission);
+  2. Every policy/ICER magnitude in `headline`, `claim`, `range_summary`, and `evidence_table` either carries an explicit quarantine/exploratory disclaimer **or** the claim records a non-empty `quarantine_separation_note` documenting which numbers come from admitted vs. quarantined studies; and
+  3. No quarantined study's magnitudes appear unmarked in `headline` or `evidence_table`.
+- **`readmission` (on `studies.yaml`):** Explicit, auditable mechanism to readmit a quarantined study:
+  ```yaml
+  readmission:
+    status: directional_only   # or "admitted"
+    approved_by: "Lead Reviewer"
+    rationale: "Re-audited physics and verified ordering holds; absolute magnitudes remain provisional."
+    audit_script: "audits/verify_study_01.py"  # optional
+  ```
+  `admitted` clears study quarantine; `directional_only` caps claims below `high_confidence` and continues to require explicit exploratory/directional caveats on any quoted policy magnitudes.
 
 ---
 

@@ -153,6 +153,18 @@ def main(argv: list[str] | None = None) -> int:
     p_bun.add_argument("--packet-dir", help="Optional published release directory (brief, evidence_packets/, figures/).")
     p_bun.add_argument("--studies-audit", help="Optional studies_audit.json (computed automatically from studies.yaml if omitted).")
     p_bun.add_argument("--extra-audit", nargs="*", default=[], help="Optional extra audit Markdown/JSON files copied into synthesis/audits/.")
+    p_bun.add_argument(
+        "--include-path",
+        action="append",
+        default=[],
+        help="Optional repeatable provenance file or directory to include (SRC or DEST_SUBDIR=SRC).",
+    )
+    p_bun.add_argument(
+        "--exclude-glob",
+        action="append",
+        default=[],
+        help="Optional repeatable glob pattern to exclude matching files from the bundle.",
+    )
     p_bun.add_argument("--brief-stem", help="Optional brief filename stem inside --packet-dir (auto-detected if omitted).")
     p_bun.add_argument("--title", default="Scientific Synthesis & Runnable Study Archive", help="Bundle title.")
     p_bun.add_argument("--version-label", default="v1", help="Version label recorded in MANIFEST.json and READMEs.")
@@ -311,6 +323,8 @@ def main(argv: list[str] | None = None) -> int:
         help="Validate that a lit_audit_log.yaml/.json has resolved, fresh, rationale-backed external recall entries.",
     )
     p_la_chk.add_argument("log_path", help="Path to lit_audit_log.yaml or lit_audit_log.json.")
+    p_la_chk.add_argument("--ledger", help="Optional ledger directory to verify 'ledger_targets' IDs against.")
+    p_la_chk.add_argument("--questions", help="Optional questions.yaml path to include when verifying 'ledger_targets'.")
     p_la_chk.add_argument("--max-age-days", type=int, default=90, help="Max age in days before entries are flagged stale (default: 90).")
     p_la_chk.add_argument("--strict", action="store_true", help="Fail on warnings as well as errors.")
     p_la_chk.add_argument("--allow-open", action="store_true", help="Downgrade 'open' entries from errors to warnings.")
@@ -502,6 +516,8 @@ def main(argv: list[str] | None = None) -> int:
             packet_dir=args.packet_dir,
             studies_audit_path=args.studies_audit,
             extra_audit_files=args.extra_audit,
+            extra_includes=args.include_path or None,
+            exclude_patterns=args.exclude_glob or None,
             brief_stem=args.brief_stem,
             bundle_title=args.title,
             version_label=args.version_label,
@@ -670,6 +686,7 @@ def main(argv: list[str] | None = None) -> int:
                     "approved_patches": res.approved_patches,
                     "revised_patches": res.revised_patches,
                     "rejected_patches": res.rejected_patches,
+                    "missing_verdict_rejected": res.missing_verdict_rejected,
                     "restored_patches": res.restored_patches,
                     "applied": res.applied,
                     "validation_errors": res.validation_errors,
@@ -803,6 +820,8 @@ def main(argv: list[str] | None = None) -> int:
                     args.log_path,
                     max_age_days=args.max_age_days,
                     require_all_resolved=not bool(args.allow_open),
+                    ledger_dir=args.ledger,
+                    questions_yaml=args.questions,
                 )
             except (ValueError, FileNotFoundError) as exc:
                 print(f"[exoskeleton lit-audit check] ERROR: {exc}", file=sys.stderr)

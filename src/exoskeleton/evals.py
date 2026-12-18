@@ -13,6 +13,7 @@ merging changes — measuring:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
@@ -513,17 +514,146 @@ def get_builtin_eval_cases() -> list[EvalCase]:
     ]
 
 
-def _finding_matches_bug(finding: dict[str, Any], bug: ExpectedBug) -> bool:
-    blob = " ".join(
-        str(finding.get(k) or "")
-        for k in ("summary", "evidence_basis", "suggested_fix")
-    ).lower()
-    blob += " " + " ".join(str(t).lower() for t in (finding.get("targets") or []))
+_NON_DEFECT_SEVERITIES = frozenset(
+    {
+        "none",
+        "pass",
+        "passed",
+        "ok",
+        "clean",
+        "not_a_bug",
+        "not a bug",
+        "false_alarm",
+        "false alarm",
+        "no_issue",
+        "no_defect",
+        "verified_clean",
+    }
+)
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:(?<!\bal)[.!?]+(?=\s|$)|[;\n]+|,\s+(?:but|however|yet|whereas|while)\b|\bhowever\s*,?\s+)",
+    re.IGNORECASE,
+)
+
+_NO_ACTION_FIX_RE = re.compile(
+    r"^\s*(?:none|n/?a|no\s+(?:fix|action|changes?)\s*(?:needed|required)?|nothing\s+to\s+fix|leave\s+as[\s-]is)\s*[.!]?\s*$",
+    re.IGNORECASE,
+)
+
+_DENIAL_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:there\s+(?:is|are)\s+)?no\s+(?:[a-z0-9_-]+\s+){0,2}(?:bug|bugs|defect|defects|error|errors|issue|issues|"
+        r"problem|problems|leak|leaks|leakage|violation|violations|mismatch|mismatches|"
+        r"discrepancy|discrepancies|inversion|omission|dropout|shift|overreach|flaw|flaws|"
+        r"anomaly|anomalies)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bnot\s+an?\s+(?:[a-z0-9_-]+\s+){0,2}(?:bug|defect|error|issue|problem|leak|violation|mismatch|discrepancy|flaw)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\bno\s+evidence\s+of\s+(?:a\s+|an\s+|any\s+)?(?:[a-z0-9_-]+\s+){0,2}(?:bug|defect|error|issue|leak|leakage|"
+        r"violation|mismatch|inversion|omission|dropout|mixing|shift|overreach|problem|flaw)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:does|do|did)\s+not\s+(?:leak|fail|invert|omit|drop|mix|violate|mislabel|"
+        r"overreach|miscalculate|underbill|overcount|shift|"
+        r"have\s+(?:a|an|any)\s+(?:bug|defect|error|issue|mismatch|leak|violation|problem|flaw))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:is|are|was|were)\s+(?:clean|verified\s+clean|not\s+(?:affected|buggy|inverted|"
+        r"leaked|leaking|omitted|dropped|mislabeled|mismatched|flawed|wrong|erroneous|"
+        r"an?\s+(?:issue|bug|defect|problem|error|leak|violation))|"
+        r"free\s+of\s+(?:bugs|defects|errors|leaks|issues)|"
+        r"(?:accurately|correctly|properly)\s+(?:reported|scoped|computed|calculated|handled|"
+        r"converted|aligned|billed|labeled|excluded|quarantined|separated))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:correctly|properly|accurately)\s+(?:handles?|computes?|calculates?|converts?|"
+        r"aligns?|bills?|labels?|scopes?|excludes?|quarantines?|separates?)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:verified\s+clean|false\s+alarm|all\s+clear|nothing\s+wrong|"
+        r"no\s+(?:action|fix|changes?)\s+(?:needed|required))\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?:bug|defect|error|issue|problem|leak|leakage|violation|mismatch|discrepancy|"
+        r"inversion|flaw|overreach|dropout|bias|drift)\b[^.;,]{0,40}"
+        r"\b(?:is|are|was|were)\s+(?:absent|not\s+(?:present|found|detected|observed|triggered))\b",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _split_clauses(text: str) -> list[str]:
+    if not text or not text.strip():
+        return []
+    return [c.strip() for c in _CLAUSE_SPLIT_RE.split(text) if c and c.strip()]
+
+
+def _is_denial_clause(clause: str) -> bool:
+    s = clause.strip()
+    if not s:
+        return True
+    if _NO_ACTION_FIX_RE.fullmatch(s):
+        return True
+    return any(pat.search(s) for pat in _DENIAL_PATTERNS)
+
+
+def _count_group_hits(text_lower: str, bug: ExpectedBug) -> int:
     hits = 0
     for grp in bug.keyword_groups:
-        if any(tok.lower() in blob for tok in grp):
+        if any(tok.lower() in text_lower for tok in grp):
             hits += 1
-    return hits >= bug.min_groups
+    return hits
+
+
+def _finding_matches_bug(finding: dict[str, Any], bug: ExpectedBug) -> bool:
+    """Return True iff `finding` affirmatively reports `bug` (rejecting non-defect severities and denials)."""
+    raw_sev = str(finding.get("severity") or "").strip().lower().replace("-", "_")
+    if raw_sev in _NON_DEFECT_SEVERITIES:
+        return False
+
+    summary_txt = str(finding.get("summary") or "").strip()
+    evidence_txt = str(finding.get("evidence_basis") or "").strip()
+    fix_txt = str(finding.get("suggested_fix") or "").strip()
+    targets_blob = " ".join(str(t).lower() for t in (finding.get("targets") or []))
+
+    summary_clauses = _split_clauses(summary_txt)
+    evidence_clauses = _split_clauses(evidence_txt)
+    fix_clauses = _split_clauses(fix_txt)
+
+    summary_denials = [c for c in summary_clauses if _is_denial_clause(c)]
+    summary_assertions = [c for c in summary_clauses if not _is_denial_clause(c)]
+    fix_assertions = [c for c in fix_clauses if not _is_denial_clause(c)]
+    evidence_assertions = [c for c in evidence_clauses if not _is_denial_clause(c)]
+
+    # If the summary consists entirely of denial/exoneration clauses and no actionable fix is proposed, reject
+    if summary_clauses and not summary_assertions and not fix_assertions:
+        return False
+
+    # If the summary explicitly denies this specific bug (denial clause hits bug keywords) while
+    # neither summary assertions nor suggested_fix assert it, do not let raw code quotes in
+    # evidence_basis falsely score as a hit.
+    if summary_denials:
+        denial_blob = (" ".join(summary_denials) + " " + targets_blob).lower()
+        assert_sum_fix_blob = (" ".join(summary_assertions + fix_assertions) + " " + targets_blob).lower()
+        if _count_group_hits(denial_blob, bug) >= bug.min_groups and _count_group_hits(assert_sum_fix_blob, bug) < bug.min_groups:
+            return False
+
+    all_assertions = summary_assertions + evidence_assertions + fix_assertions
+    if not all_assertions:
+        return False
+
+    effective_blob = (" ".join(all_assertions) + " " + targets_blob).lower()
+    return _count_group_hits(effective_blob, bug) >= bug.min_groups
 
 
 def score_eval_case(case: EvalCase, result: CriticResult) -> dict[str, Any]:

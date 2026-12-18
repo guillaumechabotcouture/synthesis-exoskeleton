@@ -34,13 +34,19 @@ Maps each `study_id` to its raw output directory on disk (relative paths resolve
 
 - **Required:** `study_id` (unique string)
 - **Used by `exoskeleton audit`:** `path` (relative or absolute path to study directory)
-- **Common optional fields:** `wave`, `title`, `archetype`, `status`, `notes`
+- **Common optional fields:** `wave`, `title`, `archetype`, `status`, `cite_key`, `short_id`, `display_id`, `index`, `readmission`, `notes`
+- **Auditable study-level `readmission` (validated if present):**
+  - `status` ∈ `{directional_only, admitted}`
+  - `approved_by` (non-empty string)
+  - `rationale` (non-empty string)
+  - `audit_script` (optional path/command string)
 
 ```yaml
 studies:
   - study_id: sim-01-baseline
     wave: w1
     path: ../raw_studies/sim-01-baseline
+    cite_key: "[S1]"
     title: "Setting A baseline portfolio model"
     status: active
 ```
@@ -66,6 +72,9 @@ Synthesized conclusions backed by facts and/or studies. Retracted or superseded 
   - `derivation_chain` (ordered list of logical steps audited by `logic_auditor`)
   - `update_log` (pseudo-Bayesian belief log: `[{wave, prior, evidence, posterior}]`)
   - `evidence_table` (either list of row dicts or `{headers: [...], rows: [[...]]}`)
+  - `quarantine_separated` (boolean) + `quarantine_separation_note` (non-empty string explaining which magnitudes come from admitted vs. quarantined studies; honored only when at least one non-quarantined supporting study is present and no quarantined study magnitudes appear unmarked in `headline` or `evidence_table`)
+  - `independent_of_study_critiques` (non-empty string rationale required for a `high_confidence` claim to cite a study with an active pivotal critique alongside non-model primary facts, provided no policy magnitudes are quoted from that study)
+  - `run_review_override` (non-empty string rationale or `{approved_by, rationale}` allowing a `directional_conditional` claim to cite a study whose per-run `claim_review.json` marked the run blocked or all policy claims withheld)
   - `iteration_receipts` (automatically appended by `exoskeleton iterate --apply`)
 
 ```yaml
@@ -169,7 +178,8 @@ notes:
 6. `severity: pivotal` critique with empty `targets`.
 7. `status: resolved` critique missing a non-empty `resolution`.
 8. **Direct confidence-laundering block:** a `high_confidence` claim targeted by an unresolved (`open`, `dissent`, or `evidence_limited`) `pivotal` critique.
-9. **Transitive model-only block:** a **model-only** `high_confidence` claim (one with no `supported_by_facts`) supported by a study that has an active `pivotal` critique. *(Claims backed by independent primary `facts.yaml` anchors remain eligible even if an accompanying model has a bug.)*
+9. **Transitive study-critique block:** any `high_confidence` claim citing a study in `supported_by_studies` that has an active `pivotal` critique. Attaching `supported_by_facts` alone does **not** bypass this rule — exemption requires removing the critiqued study from `supported_by_studies` OR setting an explicit non-empty `independent_of_study_critiques` rationale backed by non-model primary facts (`source_type` not starting with `model`), with no direct pivotal critique on the claim and no policy magnitudes quoted from that study.
+10. **Study readmission schema validation:** any `readmission` block on `studies.yaml` must specify `status` ∈ `{directional_only, admitted}` plus non-empty strings `approved_by` and `rationale`.
 
 ---
 

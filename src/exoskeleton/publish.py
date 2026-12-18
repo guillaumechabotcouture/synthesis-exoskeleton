@@ -36,6 +36,8 @@ import yaml
 from exoskeleton.audit import (
     audit_document_structure,
     audit_quarantine_compliance,
+    audit_scorecard_claim_review_consistency,
+    get_study_readmission,
     is_claim_quarantined,
     is_study_quarantined,
     parse_single_markdown_image,
@@ -309,12 +311,49 @@ def _split_evidence_table_by_quarantine(
     )
 
 
+def _format_open_pivotal_cell(aud: dict[str, Any]) -> str:
+    """Format the Open Pivotal / Run Objections cell, surfacing claim_review.json counts when present."""
+    piv = aud.get("open_pivotal_count")
+    piv_s = "n/a" if piv is None else str(piv)
+    run_open = aud.get("run_open_findings_count")
+    run_high = aud.get("run_open_high_findings_count")
+    if run_open is None and run_high is None:
+        return piv_s
+    bits: list[str] = []
+    if run_open is not None:
+        bits.append(f"{run_open} open")
+    if run_high is not None:
+        bits.append(f"{run_high} high")
+    return f"{piv_s} (run: {', '.join(bits)})"
+
+
+def _format_admission_cell(
+    aud: dict[str, Any],
+    study_entry: dict[str, Any] | None = None,
+) -> str:
+    raw_adm = aud.get("study_admission")
+    adm = "n/a" if raw_adm is None or not str(raw_adm).strip() else str(raw_adm)
+    readm = get_study_readmission(aud, study_entry)
+    if readm is not None:
+        if readm["status"] == "admitted":
+            adm = f"{adm} [READMITTED]"
+        elif readm["status"] == "directional_only":
+            adm = f"{adm} [DIRECTIONAL_ONLY]"
+    elif is_study_quarantined(aud, study_entry):
+        adm = f"{adm} [QUARANTINED]"
+    elif aud.get("run_all_policy_claims_withheld") is True:
+        adm = f"{adm} [run: all withheld]"
+    return adm
+
+
 def _render_study_telemetry_table(
     study_rows: list[tuple[str, str]],
     studies_audit: dict[str, dict[str, Any]],
     *,
     show_param_health: bool,
+    ledger_studies: dict[str, dict[str, Any]] | None = None,
 ) -> list[str]:
+    st_map = ledger_studies or {}
     if show_param_health:
         lines = [
             "| Study | Relation | Admission | Holdout WAPE (Looks) | Open Pivotal | CSV Clean | Parameter & Physics Health |",
@@ -332,22 +371,18 @@ def _render_study_telemetry_table(
         looks = "n/a" if aud.get("holdout_looks") is None else aud["holdout_looks"]
         scen_clean = (aud.get("scenarios") or {}).get("clean")
         scen_ok = "n/a" if scen_clean is None else scen_clean
-        piv = aud.get("open_pivotal_count")
-        piv_s = "n/a" if piv is None else str(piv)
-        raw_adm = aud.get("study_admission")
-        adm = "n/a" if raw_adm is None or not str(raw_adm).strip() else str(raw_adm)
-        if is_study_quarantined(aud):
-            adm = f"{adm} [QUARANTINED]"
+        piv_s = _format_open_pivotal_cell(aud)
+        adm = _format_admission_cell(aud, st_map.get(sid))
         if show_param_health:
             ph_cell = _md_cell(_format_parameter_health(aud, include_convergence=True))
             lines.append(
                 f"| `{_md_cell(sid)}` | {rel} | {_md_cell(adm)} | "
-                f"{wape} ({looks}) | {piv_s} | {_md_cell(scen_ok)} | {ph_cell} |"
+                f"{wape} ({looks}) | {_md_cell(piv_s)} | {_md_cell(scen_ok)} | {ph_cell} |"
             )
         else:
             lines.append(
                 f"| `{_md_cell(sid)}` | {rel} | {_md_cell(adm)} | "
-                f"{wape} ({looks}) | {piv_s} | {_md_cell(scen_ok)} |"
+                f"{wape} ({looks}) | {_md_cell(piv_s)} | {_md_cell(scen_ok)} |"
             )
     return lines
 
@@ -466,10 +501,10 @@ def _render_evidence_packet(
     con_facts = [facts[f] for f in claim.get("contradicted_by_facts", []) if f in facts]
     sup_studies = [s for s in claim.get("supported_by_studies", []) if s in studies]
     con_studies = [s for s in claim.get("contradicted_by_studies", []) if s in studies]
-    quarantined_sup = [s for s in sup_studies if is_study_quarantined(studies_audit.get(s))]
-    quarantined_con = [s for s in con_studies if is_study_quarantined(studies_audit.get(s))]
+    quarantined_sup = [s for s in sup_studies if is_study_quarantined(studies_audit.get(s), studies.get(s))]
+    quarantined_con = [s for s in con_studies if is_study_quarantined(studies_audit.get(s), studies.get(s))]
     all_quarantined_studies = sorted(set(quarantined_sup + quarantined_con))
-    claim_quarantined = is_claim_quarantined(claim, studies_audit)
+    claim_quarantined = is_claim_quarantined(claim, studies_audit, studies)
 
     origin = ORIGIN_BADGES.get(str(claim.get("origin_tag", "")), f"[{claim.get('origin_tag', 'Model')}]")
     tier_lbl = TIER_LABELS.get(str(claim.get("tier", "")), str(claim.get("tier", "Unspecified")))
@@ -617,13 +652,15 @@ def _render_evidence_packet(
 
     if sup_studies or con_studies:
         all_study_rows = [(s, "Supports") for s in sup_studies] + [(s, "Contradicts") for s in con_studies]
-        admitted_rows = [(s, rel) for s, rel in all_study_rows if not is_study_quarantined(studies_audit.get(s))]
-        quarantined_rows = [(s, rel) for s, rel in all_study_rows if is_study_quarantined(studies_audit.get(s))]
+        admitted_rows = [(s, rel) for s, rel in all_study_rows if not is_study_quarantined(studies_audit.get(s), studies.get(s))]
+        quarantined_rows = [(s, rel) for s, rel in all_study_rows if is_study_quarantined(studies_audit.get(s), studies.get(s))]
         show_ph = any(_has_parameter_health(studies_audit.get(s)) for s, _ in all_study_rows)
 
         if admitted_rows:
             lines += ["## Linked Modeling Studies (Deterministic Audit Telemetry)", ""]
-            lines += _render_study_telemetry_table(admitted_rows, studies_audit, show_param_health=show_ph)
+            lines += _render_study_telemetry_table(
+                admitted_rows, studies_audit, show_param_health=show_ph, ledger_studies=studies
+            )
             lines.append("")
 
         if quarantined_rows:
@@ -638,7 +675,9 @@ def _render_evidence_packet(
                 "*Studies below have `exploratory_withheld` / `pivotal_blocked` admission status; their numeric outputs are quarantined for diagnostics only.*",
                 "",
             ]
-            lines += _render_study_telemetry_table(quarantined_rows, studies_audit, show_param_health=show_ph)
+            lines += _render_study_telemetry_table(
+                quarantined_rows, studies_audit, show_param_health=show_ph, ledger_studies=studies
+            )
             lines.append("")
 
     human_crits = [c for c in critiques if classify_author_type(c) == "human"]
@@ -869,8 +908,9 @@ def _render_master_brief(
         for cid, c in claims.items()
         if c.get("tier") != "retracted" and not c.get("superseded_by")
     )
-    settled_ids = [cid for cid in active_ids if not is_claim_quarantined(claims[cid], studies_audit)]
-    quarantined_ids = [cid for cid in active_ids if is_claim_quarantined(claims[cid], studies_audit)]
+    studies_map_hdr = ledger.get("studies", {})
+    settled_ids = [cid for cid in active_ids if not is_claim_quarantined(claims[cid], studies_audit, studies_map_hdr)]
+    quarantined_ids = [cid for cid in active_ids if is_claim_quarantined(claims[cid], studies_audit, studies_map_hdr)]
     retired_ids = sorted(
         cid
         for cid, c in claims.items()
@@ -959,7 +999,23 @@ def _render_master_brief(
     _emit_anchor("after_claims")
 
     # 4b. Quarantined Diagnostics — Strictly separated from settled headline policy findings
-    if quarantined_ids:
+    studies_map_ref = ledger.get("studies", {})
+    listed_q_studies: set[str] = set()
+    for cid in quarantined_ids:
+        for s in claims[cid].get("supported_by_studies") or []:
+            if is_study_quarantined(studies_audit.get(s), studies_map_ref.get(s)):
+                listed_q_studies.add(str(s))
+    unlisted_q_studies = sorted(
+        sid
+        for sid, aud in studies_audit.items()
+        if (
+            (is_study_quarantined(aud, studies_map_ref.get(sid)) and get_study_readmission(aud, studies_map_ref.get(sid)) is None)
+            or (aud.get("run_all_policy_claims_withheld") is True and get_study_readmission(aud, studies_map_ref.get(sid)) is None)
+        )
+        and sid not in listed_q_studies
+    )
+
+    if quarantined_ids or unlisted_q_studies:
         lines += [
             f"## {QUARANTINE_SECTION_TITLE}",
             "",
@@ -968,23 +1024,41 @@ def _render_master_brief(
             "(`exploratory_withheld` / `pivotal_blocked`). They are retained strictly for technical "
             "diagnosis and must NOT be cited as settled policy estimates.",
             "",
-            "| ID | Tier | Linked Withheld / Blocked Studies | Quarantined Diagnostic Summary |",
-            "| --- | --- | --- | --- |",
         ]
-        for cid in quarantined_ids:
-            c = claims[cid]
-            tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
-            q_sids = [
-                f"`{s}` ({studies_audit[s].get('study_admission', 'withheld')})"
-                for s in (c.get("supported_by_studies") or [])
-                if is_study_quarantined(studies_audit.get(s))
+        if quarantined_ids:
+            lines += [
+                "| ID | Tier | Linked Withheld / Blocked Studies | Quarantined Diagnostic Summary |",
+                "| --- | --- | --- | --- |",
             ]
-            q_str = ", ".join(q_sids) if q_sids else "Tier withheld"
-            summary_txt = _md_cell(c.get("headline") or _brief_sentence(c["claim"], 150))
-            lines.append(
-                f"| [{cid}](evidence_packets/{cid}.md) | **{tier}** | {_md_cell(q_str)} | {summary_txt} |"
-            )
-        lines.append("")
+            for cid in quarantined_ids:
+                c = claims[cid]
+                tier = TIER_LABELS.get(str(c.get("tier", "")), str(c.get("tier", "")))
+                q_sids = [
+                    f"`{s}` ({studies_audit[s].get('study_admission', 'withheld')})"
+                    for s in (c.get("supported_by_studies") or [])
+                    if is_study_quarantined(studies_audit.get(s), studies_map_ref.get(s))
+                ]
+                q_str = ", ".join(q_sids) if q_sids else "Tier withheld"
+                summary_txt = _md_cell(c.get("headline") or _brief_sentence(c["claim"], 150))
+                lines.append(
+                    f"| [{cid}](evidence_packets/{cid}.md) | **{tier}** | {_md_cell(q_str)} | {summary_txt} |"
+                )
+            lines.append("")
+        if unlisted_q_studies:
+            lines += [
+                "### Quarantined / Excluded Studies (Not Backed by Settled Claims)",
+                "",
+                "| Study ID | Admission | Run Claim-Review Status |",
+                "| --- | --- | --- |",
+            ]
+            for sid in unlisted_q_studies:
+                aud = studies_audit.get(sid) or {}
+                adm = _format_admission_cell(aud, studies_map_ref.get(sid))
+                run_adm = aud.get("run_study_admission") or "n/a"
+                run_open = aud.get("run_open_findings_count")
+                run_note = f"{run_adm}" + (f" ({run_open} open)" if run_open is not None else "")
+                lines.append(f"| `{_md_cell(sid)}` | {_md_cell(adm)} | {_md_cell(run_note)} |")
+            lines.append("")
 
     # 5. Do-Not-Regress Log (Important negative guardrails stay in main body!)
     if retired_ids:
@@ -1165,22 +1239,18 @@ def _render_master_brief(
             v_raw = a.get("verify_ok")
             v_ok = "Pass" if v_raw is True else ("n/a" if v_raw is None else str(v_raw))
             c_ok = "Clean" if (a.get("scenarios") or {}).get("clean") else "Check"
-            piv = a.get("open_pivotal_count")
-            piv_s = "n/a" if piv is None else str(piv)
-            raw_adm = a.get("study_admission")
-            adm = "n/a" if raw_adm is None or not str(raw_adm).strip() else str(raw_adm)
-            if is_study_quarantined(a):
-                adm = f"{adm} [QUARANTINED]"
+            piv_s = _format_open_pivotal_cell(a)
+            adm = _format_admission_cell(a, studies_map_ref.get(sid))
             if show_ph_app:
                 ph_cell = _md_cell(_format_parameter_health(a, include_convergence=False))
                 lines.append(
                     f"| `{_md_cell(sid)}`{wave} | {_md_cell(adm)} | "
-                    f"{v_ok} / {c_ok} | {ess} / {rhat} | {wape} ({looks}) | {piv_s} | {ph_cell} |"
+                    f"{v_ok} / {c_ok} | {ess} / {rhat} | {wape} ({looks}) | {_md_cell(piv_s)} | {ph_cell} |"
                 )
             else:
                 lines.append(
                     f"| `{_md_cell(sid)}`{wave} | {_md_cell(adm)} | "
-                    f"{v_ok} / {c_ok} | {ess} / {rhat} | {wape} ({looks}) | {piv_s} |"
+                    f"{v_ok} / {c_ok} | {ess} / {rhat} | {wape} ({looks}) | {_md_cell(piv_s)} |"
                 )
         lines.append("")
 
@@ -1290,16 +1360,12 @@ def _render_ir_studies_table(
         v_ok = "Pass" if v_raw is True else ("n/a" if v_raw is None else str(v_raw))
         scen_clean = (a.get("scenarios") or {}).get("clean")
         c_ok = "Clean" if scen_clean is True else ("n/a" if scen_clean is None else "Check")
-        piv = a.get("open_pivotal_count")
-        piv_s = "n/a" if piv is None else str(piv)
-        raw_adm = a.get("study_admission")
-        adm = "n/a" if raw_adm is None or not str(raw_adm).strip() else str(raw_adm)
-        if is_study_quarantined(a):
-            adm = f"{adm} [QUARANTINED]"
+        piv_s = _format_open_pivotal_cell(a)
+        adm = _format_admission_cell(a, st)
         ph_cell = _md_cell(_format_parameter_health(a, include_convergence=False))
         lines.append(
             f"| `{_md_cell(sid)}`{wave} | {_md_cell(adm)} | {v_ok} / {c_ok} | "
-            f"{ess} / {rhat} | {wape} ({looks}) | {piv_s} | {ph_cell} |"
+            f"{ess} / {rhat} | {wape} ({looks}) | {_md_cell(piv_s)} | {ph_cell} |"
         )
     return "\n".join(lines)
 
@@ -1317,8 +1383,9 @@ def _render_ir_claims_table(
     if not active_ids:
         return "*(No active claims in ledger.)*"
 
-    settled_ids = [cid for cid in active_ids if not is_claim_quarantined(claims[cid], studies_audit)]
-    quarantined_ids = [cid for cid in active_ids if is_claim_quarantined(claims[cid], studies_audit)]
+    ir_studies_map = ledger.get("studies") or {}
+    settled_ids = [cid for cid in active_ids if not is_claim_quarantined(claims[cid], studies_audit, ir_studies_map)]
+    quarantined_ids = [cid for cid in active_ids if is_claim_quarantined(claims[cid], studies_audit, ir_studies_map)]
 
     def _row(cid: str) -> str:
         c = claims[cid]
@@ -2153,10 +2220,13 @@ def publish_release(
     if lit_audit_log_path is not None:
         from exoskeleton.lit_audit import check_lit_audit_log
 
+        q_path_cand = Path(ledger_dir) / "questions.yaml"
         lit_audit_status = check_lit_audit_log(
             lit_audit_log_path,
             max_age_days=lit_audit_max_age_days,
             require_all_resolved=True,
+            ledger=ledger,
+            questions_yaml=q_path_cand if q_path_cand.is_file() else None,
         )
         if strict_lit_audit and not lit_audit_status["ok"]:
             raise ValueError(
@@ -2219,6 +2289,9 @@ def publish_release(
         else _render_master_brief(ledger, studies_audit, narrative, figures_manifest)
     )
     quarantine_warnings = audit_quarantine_compliance(ledger, studies_audit, brief_md=brief_md)
+    claim_review_warnings = audit_scorecard_claim_review_consistency(
+        ledger, studies_audit, brief_md=brief_md
+    )
     if strict_quarantine and quarantine_warnings:
         raise ValueError(
             "Cannot publish release — quarantined policy magnitude leaks detected:\n- "
@@ -2271,7 +2344,11 @@ def publish_release(
             f"| `{_md_cell(cid)}` | {_md_cell(c.get('theme', ''))} | {_md_cell(badge)} | "
             f"**{tier}** | {_md_cell(c.get('headline') or c['claim'])} | [{pkt_name}](evidence_packets/{pkt_name}) |"
         )
-        if c.get("tier") != "retracted" and not c.get("superseded_by") and is_claim_quarantined(c, studies_audit):
+        if (
+            c.get("tier") != "retracted"
+            and not c.get("superseded_by")
+            and is_claim_quarantined(c, studies_audit, ledger.get("studies"))
+        ):
             quarantined_index_rows.append(row_line)
         else:
             index_lines.append(row_line)
@@ -2349,6 +2426,7 @@ def publish_release(
         "zip": str(Path(zip_out).resolve()) if zip_out is not None else None,
         "undefined_acronyms": undefined_acronyms,
         "quarantine_warnings": quarantine_warnings,
+        "claim_review_warnings": claim_review_warnings,
         "structure_warnings": structure_warnings,
         "review_provenance": review_provenance,
         "lit_audit": lit_audit_status,
